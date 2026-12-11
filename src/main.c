@@ -3,12 +3,20 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * Shaft carries 4 magnets spaced 90 degrees apart. Two hall-effect sensors
+ * Shaft carries 2 magnets spaced 180 degrees apart. Two hall-effect sensors
  * (P0.08 = HALL_A, P0.11 = HALL_B) are mounted so that each passing magnet
  * triggers them in sequence rather than at the same instant. Each pair of
  * edges from the two sensors is one count; the sensor that fires first gives
  * the direction. A pulse is held until its second sensor fires, so pauses in
  * shaft movement do not lose counts.
+ *
+ * Direction reference: the default direction is CW, meaning motion from the
+ * closed position (CAL_MIN, 0%) toward the open position (CAL_MAX, 100%).
+ * HALL_B leads for CW and HALL_A leads for CCW. Pressing CAL_DIR inverts
+ * this mapping. Direction is set on each hall event and reverts to
+ * DIRECTION_STOPPED after the stop timeout. When the case is fixed to the
+ * left side of the shaft, the direction will be CW for motion from CAL_MIN to CAL_MAX.
+ * Mapping assumes this orientation for correct CW/CCW detection.
  */
 
 #include <zephyr/device.h>
@@ -51,22 +59,27 @@
 
 /* One magnet pass fires both Hall sensors. A pending edge is kept until the
  * other sensor fires, however long the shaft pauses in between. */
-#define HALL_PAIR_MIN_MS 5
-#define ADV_BURST_DURATION_MS 500
+#define HALL_PAIR_MIN_MS 1
+#define ADV_BURST_DURATION_MS 1000
 #define ADV_HEARTBEAT_INTERVAL_MS (30 * MSEC_PER_SEC)
 #define POSITION_SAVE_DELAY_MS (60 * MSEC_PER_SEC) /* save position every 60 seconds to prevent rapid fire saves */
 #define POSITION_STATE_NVS_ID 1U
 #define POSITION_STATE_MAGIC 0x47524D50U
 #define CAL_DIR_DEBOUNCE_MS 200
+/* Initial gap between counts: 2 m in 14 s on a 50 mm pulley (about 143 mm/s)
+ * with 4 counts per revolution (39.3 mm per count) is about 275 ms. */
+#define STOP_GAP_INITIAL_MS 275
+#define STOP_GAP_MULTIPLIER 2
+#define STOP_GAP_MIN_TIMEOUT_MS 200
+#define STOP_GAP_NVS_ID 2U
 
 /* CR2032 has no external divider; sample VDD directly via the internal SAADC
  * input. */
 #define BATTERY_SAMPLE_INTERVAL_MS (5 * 60 * MSEC_PER_SEC)
 
-/* Measured offset correcting for internal reference/VDD-readback error;
- * bench comparison against a multimeter showed the raw conversion reads
- * ~75 mV low. */
-#define BATTERY_CAL_OFFSET_MV 300 /* Diode voltage drop compensation */
+/* Bench calibration offset added to the SAADC conversion to match a
+ * multimeter reading. */
+#define BATTERY_CAL_OFFSET_MV 440
 
 static const struct device *battery_adc = DEVICE_DT_GET(ADC_NODE);
 static const struct adc_channel_cfg battery_adc_cfg = {
@@ -110,9 +123,9 @@ static const struct gpio_dt_spec cal_dir_button = {
 };
 
 enum shaft_direction {
-  DIRECTION_UNKNOWN = 0,
+  DIRECTION_CCW = -1,
+  DIRECTION_STOPPED = 0,
   DIRECTION_CW = 1,
-  DIRECTION_CCW = 2,
 };
 
 enum hall_event {
@@ -125,7 +138,7 @@ struct __packed rot_adv_packet {
   uint16_t company_id;
   int32_t position_count;
   uint8_t position_percent;
-  uint8_t direction;
+  int8_t direction;
   uint16_t battery_mv;
   uint8_t button_state;
 };
@@ -162,7 +175,12 @@ static struct k_work_delayable adv_heartbeat_work;
 static struct k_work_delayable position_save_work;
 static struct nvs_fs position_nvs;
 static atomic_t position_count;
-static atomic_t last_direction = ATOMIC_INIT(DIRECTION_UNKNOWN);
+static atomic_t last_direction = ATOMIC_INIT(DIRECTION_STOPPED);
+static atomic_t stop_gap_ms = ATOMIC_INIT(STOP_GAP_INITIAL_MS);
+static struct k_work_delayable direction_stop_work;
+static struct k_work stop_gap_save_work;
+/* Set by the CAL_DIR button; the stop gap is only learned until the next stop. */
+static atomic_t stop_gap_learning = ATOMIC_INIT(0);
 static atomic_t bluetooth_ready;
 static atomic_t cal_min_position;
 static atomic_t cal_max_position;
@@ -179,6 +197,8 @@ static bool adv_active;
 /* Only accessed from the serialized GPIO ISR context. */
 static enum hall_event pending_event = HALL_EVENT_NONE;
 static int64_t pending_event_ms;
+static bool have_last_count;
+static int64_t last_count_ms;
 
 static int init_position_storage(void) {
   struct flash_pages_info page_info;
@@ -260,6 +280,31 @@ static void schedule_position_save(void) {
                           K_MSEC(POSITION_SAVE_DELAY_MS));
 }
 
+static void restore_stop_gap(void) {
+  uint32_t learned_ms;
+
+  if (nvs_read(&position_nvs, STOP_GAP_NVS_ID, &learned_ms,
+               sizeof(learned_ms)) == sizeof(learned_ms)) {
+    atomic_set(&stop_gap_ms, (atomic_val_t)learned_ms);
+  }
+}
+
+static void stop_gap_save_work_handler(struct k_work *work) {
+  uint32_t learned_ms = (uint32_t)atomic_get(&stop_gap_ms);
+  ssize_t written;
+
+  ARG_UNUSED(work);
+
+  written = nvs_write(&position_nvs, STOP_GAP_NVS_ID, &learned_ms,
+                      sizeof(learned_ms));
+  if (written < 0 ||
+      (written != 0 && (size_t)written != sizeof(learned_ms))) {
+#ifdef CONFIG_BT_DEBUG_LOG
+    printk("Stop gap save failed (err %d)\n", (int)written);
+#endif
+  }
+}
+
 static int sample_battery_mv(uint16_t *measured_mv) {
   int ret;
   int32_t sample_mv;
@@ -338,7 +383,7 @@ static void update_adv_packet(void) {
   position = atomic_get(&position_count);
   adv_packet.position_count = position;
   adv_packet.position_percent = compute_position_percent(position);
-  adv_packet.direction = (uint8_t)atomic_get(&last_direction);
+  adv_packet.direction = (int8_t)atomic_get(&last_direction);
   adv_packet.battery_mv = battery_mv;
   adv_packet.button_state = read_button_state();
 }
@@ -383,11 +428,11 @@ static void advertise_packet_burst(bool force) {
   (void)k_work_reschedule(&adv_heartbeat_work,
                           K_MSEC(ADV_HEARTBEAT_INTERVAL_MS));
 #ifdef CONFIG_BT_DEBUG_LOG
-  printk("ADV_BURST t=%lldms reason=%s ret=%d pos=%d pct=%u dir=%u "
+  printk("ADV_BURST t=%lldms reason=%s ret=%d pos=%d pct=%u dir=%d "
          "batt=%umV btn=0x%x\n",
          (long long)k_uptime_get(), force ? "heartbeat" : "change", err,
          adv_packet.position_count,
-         adv_packet.position_percent, adv_packet.direction,
+         adv_packet.position_percent, (int)adv_packet.direction,
          adv_packet.battery_mv, adv_packet.button_state);
 #endif
 }
@@ -420,6 +465,45 @@ static void adv_heartbeat_work_handler(struct k_work *work) {
   advertise_packet_burst(true);
 }
 
+static void direction_stop_work_handler(struct k_work *work) {
+  ARG_UNUSED(work);
+  atomic_set(&last_direction, DIRECTION_STOPPED);
+  if (atomic_get(&stop_gap_learning) != 0) {
+    /* The learning sweep ends at the first stop; keep the learned value. */
+    atomic_set(&stop_gap_learning, 0);
+    k_work_submit(&stop_gap_save_work);
+  }
+  k_work_submit(&adv_update_work);
+}
+
+/* Called from the Hall ISR on every counted pulse. The stop timeout follows the
+ * last count interval, capped at the learned maximum. While learning, a gap
+ * longer than the learned value is recorded when it is still inside the stop
+ * threshold. */
+static void record_count(int64_t now_ms) {
+  int32_t learned_ms = atomic_get(&stop_gap_ms);
+  int64_t timeout_ms = STOP_GAP_MULTIPLIER * learned_ms;
+
+  if (have_last_count) {
+    int64_t gap_ms = now_ms - last_count_ms;
+
+    if (atomic_get(&stop_gap_learning) != 0 && gap_ms > learned_ms &&
+        gap_ms < STOP_GAP_MULTIPLIER * learned_ms) {
+      atomic_set(&stop_gap_ms, (atomic_val_t)gap_ms);
+      timeout_ms = STOP_GAP_MULTIPLIER * gap_ms;
+    } else if (STOP_GAP_MULTIPLIER * gap_ms < timeout_ms) {
+      timeout_ms = STOP_GAP_MULTIPLIER * gap_ms;
+    }
+    if (timeout_ms < STOP_GAP_MIN_TIMEOUT_MS) {
+      timeout_ms = STOP_GAP_MIN_TIMEOUT_MS;
+    }
+  }
+
+  have_last_count = true;
+  last_count_ms = now_ms;
+  (void)k_work_reschedule(&direction_stop_work, K_MSEC(timeout_ms));
+}
+
 /* A magnet pass fires both sensors. The first edge is held as pending until
  * the other sensor fires, however long that takes, and the pair is one count.
  * The sensor that fired first sets direction (B first -> clockwise, A first ->
@@ -446,6 +530,7 @@ static void hall_edge(enum hall_event event, int64_t now_ms) {
       atomic_dec(&position_count);
       atomic_set(&last_direction, DIRECTION_CCW);
     }
+    record_count(now_ms);
     schedule_position_save();
 #ifdef CONFIG_BT_DEBUG_LOG
     printk("Pulse t=%lldms dir=%s pos=%d\n", (long long)now_ms,
@@ -519,6 +604,12 @@ static void cal_button_irq_handler(const struct device *dev,
 
     if ((now - last_cal_dir_toggle_ms) >= CAL_DIR_DEBOUNCE_MS) {
       atomic_set(&cal_dir_position, !atomic_get(&cal_dir_position));
+      atomic_set(&last_direction, -atomic_get(&last_direction));
+      /* Start a fresh learning sweep and drop any stale pending edge. */
+      atomic_set(&stop_gap_ms, STOP_GAP_INITIAL_MS);
+      atomic_set(&stop_gap_learning, 1);
+      have_last_count = false;
+      pending_event = HALL_EVENT_NONE;
       last_cal_dir_toggle_ms = now;
       state_changed = true;
 #ifdef CONFIG_BT_DEBUG_LOG
@@ -614,6 +705,9 @@ int main(void) {
   k_work_init_delayable(&adv_stop_work, adv_stop_work_handler);
   k_work_init_delayable(&adv_heartbeat_work, adv_heartbeat_work_handler);
   k_work_init_delayable(&position_save_work, position_save_work_handler);
+  k_work_init_delayable(&direction_stop_work, direction_stop_work_handler);
+  k_work_init(&stop_gap_save_work, stop_gap_save_work_handler);
+  restore_stop_gap();
 
   if (!device_is_ready(battery_adc)) {
 #ifdef CONFIG_BT_DEBUG_LOG

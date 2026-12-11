@@ -1,3 +1,5 @@
 {
-  "cmake.sourceDirectory": "C:/Users/mlaspina.LASPINA/Documents/PlatformIO/Projects/260917-161548-zephyr-ble-beacon/zephyr"
+  "chat.newSession.defaultMode": "ask",
+  "github.copilot.chat.defaultMode": "ask",
+  "cmake.sourceDirectory": "C:/Users/mlaspina.LASPINA/Documents/PlatformIO/Projects/260917-161548-zephyr-ble-beacon/zephyr",
 }
