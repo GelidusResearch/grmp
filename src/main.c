@@ -56,6 +56,10 @@
 #define CAL_MIN_BUTTON_PIN 7 /* press at the 0% end of travel */
 #define CAL_MAX_BUTTON_PIN 6 /* press at the 100% end of travel */
 
+/* Hold at power-up to open a connectable firmware update window. */
+#define OTA_BUTTON_PIN 12
+#define OTA_WINDOW_MS (3 * 60 * MSEC_PER_SEC)
+
 /* One magnet pass fires both Hall sensors. A pending edge is kept until the
  * other sensor fires, however long the shaft pauses in between. */
 #define HALL_PAIR_MIN_MS 1
@@ -116,6 +120,11 @@ static const struct gpio_dt_spec cal_max_button = {
     .pin = CAL_MAX_BUTTON_PIN,
     .dt_flags = (GPIO_PULL_DOWN | GPIO_ACTIVE_HIGH),
 };
+static const struct gpio_dt_spec ota_button = {
+    .port = DEVICE_DT_GET(GPIO0_NODE),
+    .pin = OTA_BUTTON_PIN,
+    .dt_flags = (GPIO_PULL_DOWN | GPIO_ACTIVE_HIGH),
+};
 
 enum shaft_direction {
   DIRECTION_CCW = -1,
@@ -167,6 +176,12 @@ static struct gpio_callback cal_button_irq_cb;
 static struct k_work adv_update_work;
 static struct k_work_delayable adv_stop_work;
 static struct k_work_delayable adv_heartbeat_work;
+static struct k_work_delayable ota_window_end_work;
+static struct k_work ota_restart_work;
+/* Set while a 3 minute connectable update window is open. */
+static atomic_t ota_window_open;
+/* Latched at power-up from the OTA_BUTTON_PIN hold. */
+static bool ota_requested;
 static struct k_work_delayable position_save_work;
 static struct nvs_fs position_nvs;
 static atomic_t position_count;
@@ -445,7 +460,7 @@ static void adv_stop_work_handler(struct k_work *work) {
   int err;
 
   ARG_UNUSED(work);
-  if (!adv_active) {
+  if (!adv_active || atomic_get(&ota_window_open) != 0) {
     return;
   }
 
@@ -462,6 +477,74 @@ static void adv_stop_work_handler(struct k_work *work) {
 static void adv_heartbeat_work_handler(struct k_work *work) {
   ARG_UNUSED(work);
   advertise_packet_burst(true);
+}
+
+/* Replaces the burst advertising set with a connectable one for the update
+ * window. Connectable advertising stops on connect, so adv_active is cleared
+ * by the connection callback and the set is restarted after a disconnect. */
+static int start_ota_advertising(void) {
+  int err;
+
+  update_adv_packet();
+  if (adv_active) {
+    (void)bt_le_adv_stop();
+    adv_active = false;
+  }
+
+  err = bt_le_adv_start(
+      BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_USE_IDENTITY,
+                      BT_GAP_ADV_FAST_INT_MIN_2, BT_GAP_ADV_FAST_INT_MAX_2,
+                      NULL),
+      ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
+  if (err == 0) {
+    adv_active = true;
+  }
+  return err;
+}
+
+static void ota_window_restart_handler(struct k_work *work) {
+  ARG_UNUSED(work);
+  if (atomic_get(&ota_window_open) != 0) {
+    (void)start_ota_advertising();
+  }
+}
+
+static void ota_window_end_handler(struct k_work *work) {
+  ARG_UNUSED(work);
+  atomic_set(&ota_window_open, 0);
+  if (adv_active) {
+    (void)bt_le_adv_stop();
+    adv_active = false;
+  }
+  advertise_packet_burst(true);
+}
+
+static void ota_conn_connected(struct bt_conn *conn, uint8_t err) {
+  ARG_UNUSED(conn);
+  if (err == 0) {
+    adv_active = false;
+  }
+}
+
+static void ota_conn_disconnected(struct bt_conn *conn, uint8_t reason) {
+  ARG_UNUSED(conn);
+  ARG_UNUSED(reason);
+  if (atomic_get(&ota_window_open) != 0) {
+    k_work_submit(&ota_restart_work);
+  }
+}
+
+static struct bt_conn_cb ota_conn_cb = {
+    .connected = ota_conn_connected,
+    .disconnected = ota_conn_disconnected,
+};
+
+static void ota_window_begin(void) {
+  if (start_ota_advertising() != 0) {
+    return;
+  }
+  atomic_set(&ota_window_open, 1);
+  (void)k_work_reschedule(&ota_window_end_work, K_MSEC(OTA_WINDOW_MS));
 }
 
 static void direction_stop_work_handler(struct k_work *work) {
@@ -696,6 +779,9 @@ static void bt_ready(int err) {
   printk("Bluetooth initialized\n");
 #endif
   atomic_set(&bluetooth_ready, 1);
+  if (ota_requested) {
+    ota_window_begin();
+  }
   k_work_submit(&adv_update_work);
 #ifdef CONFIG_BT_DEBUG_LOG
   printk("Position sensor ready, advertising in bursts as %s\n", DEVICE_NAME);
@@ -728,6 +814,8 @@ int main(void) {
   k_work_init(&adv_update_work, adv_update_work_handler);
   k_work_init_delayable(&adv_stop_work, adv_stop_work_handler);
   k_work_init_delayable(&adv_heartbeat_work, adv_heartbeat_work_handler);
+  k_work_init_delayable(&ota_window_end_work, ota_window_end_handler);
+  k_work_init(&ota_restart_work, ota_window_restart_handler);
   k_work_init_delayable(&position_save_work, position_save_work_handler);
   k_work_init_delayable(&direction_stop_work, direction_stop_work_handler);
   k_work_init(&stop_gap_save_work, stop_gap_save_work_handler);
@@ -815,6 +903,16 @@ int main(void) {
 #endif
     return -1;
   }
+
+  err = configure_input(&ota_button);
+  if (err) {
+#ifdef CONFIG_BT_DEBUG_LOG
+    printk("Failed to configure OTA button (err %d)\n", err);
+#endif
+    return -1;
+  }
+  ota_requested = gpio_pin_get_dt(&ota_button) > 0;
+  bt_conn_cb_register(&ota_conn_cb);
 
   err =
       gpio_pin_interrupt_configure_dt(&cal_min_button, GPIO_INT_EDGE_TO_ACTIVE);
