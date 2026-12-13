@@ -60,15 +60,15 @@
 /* One magnet pass fires both Hall sensors. A pending edge is kept until the
  * other sensor fires, however long the shaft pauses in between. */
 #define HALL_PAIR_MIN_MS 1
-#define ADV_BURST_DURATION_MS 1000
+#define ADV_BURST_DURATION_MS 1200
 #define ADV_HEARTBEAT_INTERVAL_MS (30 * MSEC_PER_SEC)
 #define POSITION_SAVE_DELAY_MS (60 * MSEC_PER_SEC) /* save position every 60 seconds to prevent rapid fire saves */
 #define POSITION_STATE_NVS_ID 1U
 #define POSITION_STATE_MAGIC 0x47524D50U
-#define CAL_DIR_DEBOUNCE_MS 200
+#define CAL_DIR_DEBOUNCE_MS 450
 /* Initial gap between counts: 2 m in 14 s on a 50 mm pulley (about 143 mm/s)
- * with 4 counts per revolution (39.3 mm per count) is about 275 ms. */
-#define STOP_GAP_INITIAL_MS 275
+ * with 2 counts per revolution (78.5 mm per count) is about 550 ms. */
+#define STOP_GAP_INITIAL_MS 550
 #define STOP_GAP_MULTIPLIER 2
 #define STOP_GAP_MIN_TIMEOUT_MS 200
 #define STOP_GAP_NVS_ID 2U
@@ -466,7 +466,13 @@ static void adv_heartbeat_work_handler(struct k_work *work) {
 }
 
 static void direction_stop_work_handler(struct k_work *work) {
+  unsigned int key;
+
   ARG_UNUSED(work);
+  /* A half-finished pair at a stop must not pair with the next motion. */
+  key = irq_lock();
+  pending_event = HALL_EVENT_NONE;
+  irq_unlock(key);
   atomic_set(&last_direction, DIRECTION_STOPPED);
   if (atomic_get(&stop_gap_learning) != 0) {
     /* The learning sweep ends at the first stop; keep the learned value. */
