@@ -12,11 +12,11 @@
  *
  * Direction reference: the default direction is CW, meaning motion from the
  * closed position (CAL_MIN, 0%) toward the open position (CAL_MAX, 100%).
- * HALL_B leads for CW and HALL_A leads for CCW. Pressing CAL_DIR inverts
- * this mapping. Direction is set on each hall event and reverts to
- * DIRECTION_STOPPED after the stop timeout. When the case is fixed to the
- * left side of the shaft, the direction will be CW for motion from CAL_MIN to CAL_MAX.
- * Mapping assumes this orientation for correct CW/CCW detection.
+ * HALL_B leads for CW and HALL_A leads for CCW. The first pulse after a
+ * CAL_MIN press counts up and the first pulse after a CAL_MAX press counts
+ * down; that pulse fixes the sensor-to-direction mapping, so no direction
+ * button is needed. Direction is set on each hall event and reverts to
+ * DIRECTION_STOPPED after the stop timeout.
  */
 
 #include <zephyr/device.h>
@@ -55,17 +55,17 @@
 
 #define CAL_MIN_BUTTON_PIN 7 /* press at the 0% end of travel */
 #define CAL_MAX_BUTTON_PIN 6 /* press at the 100% end of travel */
-#define CAL_DIR_BUTTON_PIN 12 /* Direction select button */
 
 /* One magnet pass fires both Hall sensors. A pending edge is kept until the
  * other sensor fires, however long the shaft pauses in between. */
 #define HALL_PAIR_MIN_MS 1
+/* A reversed pulse this soon after a count is a bounce over the same magnet. */
+#define BOUNCE_WINDOW_MS 350
 #define ADV_BURST_DURATION_MS 1200
 #define ADV_HEARTBEAT_INTERVAL_MS (30 * MSEC_PER_SEC)
 #define POSITION_SAVE_DELAY_MS (60 * MSEC_PER_SEC) /* save position every 60 seconds to prevent rapid fire saves */
 #define POSITION_STATE_NVS_ID 1U
 #define POSITION_STATE_MAGIC 0x47524D50U
-#define CAL_DIR_DEBOUNCE_MS 450
 /* Initial gap between counts: 2 m in 14 s on a 50 mm pulley (about 143 mm/s)
  * with 2 counts per revolution (78.5 mm per count) is about 550 ms. */
 #define STOP_GAP_INITIAL_MS 550
@@ -114,11 +114,6 @@ static const struct gpio_dt_spec cal_min_button = {
 static const struct gpio_dt_spec cal_max_button = {
     .port = DEVICE_DT_GET(GPIO0_NODE),
     .pin = CAL_MAX_BUTTON_PIN,
-    .dt_flags = (GPIO_PULL_DOWN | GPIO_ACTIVE_HIGH),
-};
-static const struct gpio_dt_spec cal_dir_button = {
-    .port = DEVICE_DT_GET(GPIO0_NODE),
-    .pin = CAL_DIR_BUTTON_PIN,
     .dt_flags = (GPIO_PULL_DOWN | GPIO_ACTIVE_HIGH),
 };
 
@@ -179,14 +174,17 @@ static atomic_t last_direction = ATOMIC_INIT(DIRECTION_STOPPED);
 static atomic_t stop_gap_ms = ATOMIC_INIT(STOP_GAP_INITIAL_MS);
 static struct k_work_delayable direction_stop_work;
 static struct k_work stop_gap_save_work;
-/* Set by the CAL_DIR button; the stop gap is only learned until the next stop. */
+/* Set on calibration presses; the stop gap is only learned until the next stop. */
 static atomic_t stop_gap_learning = ATOMIC_INIT(0);
 static atomic_t bluetooth_ready;
 static atomic_t cal_min_position;
 static atomic_t cal_max_position;
-/* 0 = normal pulse direction, 1 = inverted (toggled by the CAL_DIR button). */
+/* 0 = normal pulse direction, 1 = inverted. Set automatically from the first
+ * pulse after a calibration press. */
 static atomic_t cal_dir_position;
-static int64_t last_cal_dir_toggle_ms = -(int64_t)CAL_DIR_DEBOUNCE_MS;
+/* +1 after CAL_MIN (next pulse counts up), -1 after CAL_MAX (next pulse counts
+ * down), 0 once the first pulse has set cal_dir_position. */
+static atomic_t cal_expect_dir = ATOMIC_INIT(0);
 static int16_t battery_sample_buffer;
 static uint16_t battery_mv;
 static int64_t last_battery_sample_ms = INT64_MIN;
@@ -199,6 +197,8 @@ static enum hall_event pending_event = HALL_EVENT_NONE;
 static int64_t pending_event_ms;
 static bool have_last_count;
 static int64_t last_count_ms;
+/* Direction (+1 up, -1 down) of the last count; 0 after a bounce undo. */
+static int8_t last_count_dir;
 
 static int init_position_storage(void) {
   struct flash_pages_info page_info;
@@ -371,7 +371,6 @@ static uint8_t read_button_state(void) {
 
   state |= (gpio_pin_get_dt(&cal_min_button) > 0) ? BIT(0) : 0U;
   state |= (gpio_pin_get_dt(&cal_max_button) > 0) ? BIT(1) : 0U;
-  state |= (gpio_pin_get_dt(&cal_dir_button) > 0) ? BIT(2) : 0U;
 
   return state;
 }
@@ -527,22 +526,47 @@ static void hall_edge(enum hall_event event, int64_t now_ms) {
 
   delta_ms = now_ms - pending_event_ms;
   if (delta_ms >= HALL_PAIR_MIN_MS) {
-    bool inverted = atomic_get(&cal_dir_position) != 0;
+    int8_t expect = (int8_t)atomic_get(&cal_expect_dir);
+    /* +1 when B fired first (raw CW), -1 when A fired first. */
+    int8_t raw = (pending_event == HALL_EVENT_B) ? 1 : -1;
 
-    if ((pending_event == HALL_EVENT_B) != inverted) {
-      atomic_inc(&position_count);
-      atomic_set(&last_direction, DIRECTION_CW);
-    } else {
-      atomic_dec(&position_count);
-      atomic_set(&last_direction, DIRECTION_CCW);
+    if (expect != 0) {
+      atomic_set(&cal_dir_position, raw != expect);
+      atomic_set(&cal_expect_dir, 0);
+      schedule_position_save();
     }
-    record_count(now_ms);
-    schedule_position_save();
+
+    int8_t dir = (int8_t)(raw * (atomic_get(&cal_dir_position) != 0 ? -1 : 1));
+
+    if (last_count_dir != 0 && dir != last_count_dir &&
+        (now_ms - last_count_ms) < BOUNCE_WINDOW_MS) {
+      /* Reversal right after a count: the shaft bounced over the same magnet,
+       * so cancel that count instead of adding a reverse one. */
+      atomic_sub(&position_count, last_count_dir);
+      last_count_dir = 0;
+      atomic_set(&last_direction, DIRECTION_STOPPED);
+      schedule_position_save();
 #ifdef CONFIG_BT_DEBUG_LOG
-    printk("Pulse t=%lldms dir=%s pos=%d\n", (long long)now_ms,
-           atomic_get(&last_direction) == DIRECTION_CW ? "CW" : "CCW",
-           (int)atomic_get(&position_count));
+      printk("Bounce undo t=%lldms pos=%d\n", (long long)now_ms,
+             (int)atomic_get(&position_count));
 #endif
+    } else {
+      if (dir > 0) {
+        atomic_inc(&position_count);
+        atomic_set(&last_direction, DIRECTION_CW);
+      } else {
+        atomic_dec(&position_count);
+        atomic_set(&last_direction, DIRECTION_CCW);
+      }
+      last_count_dir = dir;
+      record_count(now_ms);
+      schedule_position_save();
+#ifdef CONFIG_BT_DEBUG_LOG
+      printk("Pulse t=%lldms dir=%s pos=%d\n", (long long)now_ms,
+             atomic_get(&last_direction) == DIRECTION_CW ? "CW" : "CCW",
+             (int)atomic_get(&position_count));
+#endif
+    }
     pending_event = HALL_EVENT_NONE;
   } else {
     pending_event = event;
@@ -582,6 +606,17 @@ static int configure_input(const struct gpio_dt_spec *spec) {
   return gpio_pin_configure_dt(spec, GPIO_INPUT);
 }
 
+/* Starts a calibration sweep. The next pulse must count in `expect` direction
+ * (+1 up after CAL_MIN, -1 down after CAL_MAX), which fixes cal_dir_position. */
+static void begin_cal_sweep(int8_t expect) {
+  atomic_set(&cal_expect_dir, expect);
+  atomic_set(&stop_gap_ms, STOP_GAP_INITIAL_MS);
+  atomic_set(&stop_gap_learning, 1);
+  have_last_count = false;
+  last_count_dir = 0;
+  pending_event = HALL_EVENT_NONE;
+}
+
 /* Button A marks the current position as 0%; button B marks it as 100%. */
 static void cal_button_irq_handler(const struct device *dev,
                                    struct gpio_callback *cb, uint32_t pins) {
@@ -600,29 +635,12 @@ static void cal_button_irq_handler(const struct device *dev,
     atomic_set(&position_count, 0);
     atomic_set(&cal_min_position, 0);
     atomic_set(&cal_max_position, 0);
+    begin_cal_sweep(1);
   }
   if ((pins & BIT(cal_max_button.pin)) != 0U) {
     state_changed |= atomic_get(&cal_max_position) != position;
     atomic_set(&cal_max_position, position);
-  }
-  if ((pins & BIT(cal_dir_button.pin)) != 0U) {
-    int64_t now = k_uptime_get();
-
-    if ((now - last_cal_dir_toggle_ms) >= CAL_DIR_DEBOUNCE_MS) {
-      atomic_set(&cal_dir_position, !atomic_get(&cal_dir_position));
-      atomic_set(&last_direction, -atomic_get(&last_direction));
-      /* Start a fresh learning sweep and drop any stale pending edge. */
-      atomic_set(&stop_gap_ms, STOP_GAP_INITIAL_MS);
-      atomic_set(&stop_gap_learning, 1);
-      have_last_count = false;
-      pending_event = HALL_EVENT_NONE;
-      last_cal_dir_toggle_ms = now;
-      state_changed = true;
-#ifdef CONFIG_BT_DEBUG_LOG
-      printk("Pulse direction inverted=%d\n",
-             (int)atomic_get(&cal_dir_position));
-#endif
-    }
+    begin_cal_sweep(-1);
   }
 
   if (state_changed) {
@@ -816,26 +834,8 @@ int main(void) {
     return -1;
   }
 
-  err = configure_input(&cal_dir_button);
-  if (err) {
-#ifdef CONFIG_BT_DEBUG_LOG
-    printk("Failed to configure CAL_DIR button (err %d)\n", err);
-#endif
-    return -1;
-  }
-
-  err =
-      gpio_pin_interrupt_configure_dt(&cal_dir_button, GPIO_INT_EDGE_TO_ACTIVE);
-  if (err) {
-#ifdef CONFIG_BT_DEBUG_LOG
-    printk("Failed to configure CAL_DIR interrupt (err %d)\n", err);
-#endif
-    return -1;
-  }
-
   gpio_init_callback(&cal_button_irq_cb, cal_button_irq_handler,
-                     BIT(cal_min_button.pin) | BIT(cal_max_button.pin) |
-                         BIT(cal_dir_button.pin));
+                     BIT(cal_min_button.pin) | BIT(cal_max_button.pin));
 
   err = gpio_add_callback(cal_min_button.port, &cal_button_irq_cb);
   if (err) {
