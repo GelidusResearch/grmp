@@ -18,6 +18,8 @@
                 "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/lib/posix/c_lib_ext/getopt",
                 "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/soc/nordic/nrf52",
                 "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/soc/nordic/common",
+                "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/subsys/mgmt/mcumgr/util/include",
+                "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/subsys/mgmt/mcumgr/transport/include",
                 "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/subsys/bluetooth/controller/ll_sw/nordic/hal/nrf5/nrfx_glue",
                 "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/subsys/bluetooth",
                 "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/_pio/modules/hal/cmsis_6/CMSIS/Core/Include",
@@ -29,6 +31,7 @@
                 "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/modules/hal_nordic/nrfx",
                 "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/_pio/modules/debug/segger/SEGGER",
                 "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/_pio/modules/debug/segger/Config",
+                "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/_pio/modules/lib/zcbor/include",
                 ""
             ],
             "browse": {
@@ -44,6 +47,8 @@
                     "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/lib/posix/c_lib_ext/getopt",
                     "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/soc/nordic/nrf52",
                     "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/soc/nordic/common",
+                    "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/subsys/mgmt/mcumgr/util/include",
+                    "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/subsys/mgmt/mcumgr/transport/include",
                     "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/subsys/bluetooth/controller/ll_sw/nordic/hal/nrf5/nrfx_glue",
                     "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/subsys/bluetooth",
                     "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/_pio/modules/hal/cmsis_6/CMSIS/Core/Include",
@@ -55,6 +60,7 @@
                     "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/modules/hal_nordic/nrfx",
                     "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/_pio/modules/debug/segger/SEGGER",
                     "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/_pio/modules/debug/segger/Config",
+                    "C:/Users/mlaspina.LASPINA/.platformio/packages/framework-zephyr/_pio/modules/lib/zcbor/include",
                     ""
                 ]
             },

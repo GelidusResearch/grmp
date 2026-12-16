@@ -43,6 +43,7 @@
 
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/hci.h>
+#include <zephyr/bluetooth/gatt.h>
 
 #define DEVICE_NAME CONFIG_BT_DEVICE_NAME
 #define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1)
@@ -60,11 +61,20 @@
 #define OTA_BUTTON_PIN 12
 #define OTA_WINDOW_MS (3 * 60 * MSEC_PER_SEC)
 
-/* One magnet pass fires both Hall sensors. A pending edge is kept until the
- * other sensor fires, however long the shaft pauses in between. */
+/* One magnet pass fires both Hall sensors. A pending edge is held until the
+ * other sensor fires or HALL_PAIR_TIMEOUT_MS passes without it. */
 #define HALL_PAIR_MIN_MS 1
-/* A reversed pulse this soon after a count is a bounce over the same magnet. */
-#define BOUNCE_WINDOW_MS 350
+#define HALL_PAIR_TIMEOUT_MS 1000
+/* A reversal inside this quiet time after a count is a bounce over the same
+ * magnet (a stop on the magnet). Later reversals are accepted. */
+#define REVERSAL_QUIET_MS 800
+/* Closed-stop reset: an opening stroke whose duration is within
+ * FULL_STROKE_TOLERANCE_PCT of the last FULL_STROKE_HISTORY full openings is a
+ * full stroke. If the next closing stops within CLOSED_MARGIN_COUNTS of 0%,
+ * the count is set to 0%. */
+#define FULL_STROKE_HISTORY 5
+#define FULL_STROKE_TOLERANCE_PCT 2
+#define CLOSED_MARGIN_COUNTS 1
 #define ADV_BURST_DURATION_MS 1200
 #define ADV_HEARTBEAT_INTERVAL_MS (30 * MSEC_PER_SEC)
 #define POSITION_SAVE_DELAY_MS (60 * MSEC_PER_SEC) /* save position every 60 seconds to prevent rapid fire saves */
@@ -74,8 +84,11 @@
  * with 2 counts per revolution (78.5 mm per count) is about 550 ms. */
 #define STOP_GAP_INITIAL_MS 550
 #define STOP_GAP_MULTIPLIER 2
-#define STOP_GAP_MIN_TIMEOUT_MS 200
+#define STOP_GAP_MIN_TIMEOUT_MS 350
 #define STOP_GAP_NVS_ID 2U
+/* Index into the per-direction stop gap: 0 for up (opening), 1 for down
+ * (closing). Closing is faster under gravity, so the two need separate gaps. */
+#define STOP_GAP_IDX(dir) ((dir) > 0 ? 0 : 1)
 
 /* CR2032 has no external divider; sample VDD directly via the internal SAADC
  * input. */
@@ -159,6 +172,29 @@ static struct rot_adv_packet adv_packet = {
     .company_id = 0x5AFE,
 };
 
+/* Read-only device info: the BLE MAC, set in configure_static_ble_identity(). */
+static char ble_mac_str[BT_ADDR_STR_LEN];
+
+static const struct bt_uuid_128 device_info_svc_uuid =
+    BT_UUID_INIT_128(BT_UUID_128_ENCODE(0xa0e0c000, 0x1d2b, 0x4f5a, 0x9c3e,
+                                        0x6d4b8a2f1e01));
+static const struct bt_uuid_128 ble_mac_chrc_uuid =
+    BT_UUID_INIT_128(BT_UUID_128_ENCODE(0xa0e0c001, 0x1d2b, 0x4f5a, 0x9c3e,
+                                        0x6d4b8a2f1e01));
+
+static ssize_t read_ble_mac(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+                            void *buf, uint16_t len, uint16_t offset) {
+  return bt_gatt_attr_read(conn, attr, buf, len, offset, ble_mac_str,
+                           strlen(ble_mac_str));
+}
+
+BT_GATT_SERVICE_DEFINE(device_info_svc,
+                       BT_GATT_PRIMARY_SERVICE(&device_info_svc_uuid),
+                       BT_GATT_CHARACTERISTIC(&ble_mac_chrc_uuid.uuid,
+                                              BT_GATT_CHRC_READ,
+                                              BT_GATT_PERM_READ, read_ble_mac,
+                                              NULL, NULL));
+
 /* Set Advertisement data */
 static const struct bt_data ad[] = {
     BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_NO_BREDR),
@@ -186,7 +222,8 @@ static struct k_work_delayable position_save_work;
 static struct nvs_fs position_nvs;
 static atomic_t position_count;
 static atomic_t last_direction = ATOMIC_INIT(DIRECTION_STOPPED);
-static atomic_t stop_gap_ms = ATOMIC_INIT(STOP_GAP_INITIAL_MS);
+static atomic_t stop_gap_ms[2] = {ATOMIC_INIT(STOP_GAP_INITIAL_MS),
+                                  ATOMIC_INIT(STOP_GAP_INITIAL_MS)};
 static struct k_work_delayable direction_stop_work;
 static struct k_work stop_gap_save_work;
 /* Set on calibration presses; the stop gap is only learned until the next stop. */
@@ -198,8 +235,14 @@ static atomic_t cal_max_position;
  * pulse after a calibration press. */
 static atomic_t cal_dir_position;
 /* +1 after CAL_MIN (next pulse counts up), -1 after CAL_MAX (next pulse counts
- * down), 0 once the first pulse has set cal_dir_position. */
+ * down), 0 once cal_dir_position has been confirmed. */
 static atomic_t cal_expect_dir = ATOMIC_INIT(0);
+/* Consecutive pairs that must agree on raw direction before cal_dir_position
+ * is latched; one jiggle at motion start must not invert every later count. */
+#define CAL_CONFIRM_PAIRS 2
+/* Only accessed from the serialized GPIO ISR context. */
+static int8_t cal_confirm_raw;
+static int cal_confirm_count;
 static int16_t battery_sample_buffer;
 static uint16_t battery_mv;
 static int64_t last_battery_sample_ms = INT64_MIN;
@@ -214,6 +257,16 @@ static bool have_last_count;
 static int64_t last_count_ms;
 /* Direction (+1 up, -1 down) of the last count; 0 after a bounce undo. */
 static int8_t last_count_dir;
+/* Current stroke: from its first count until the direction stop. */
+static bool stroke_active;
+static int64_t stroke_start_ms;
+static int8_t stroke_dir_active;
+/* Durations of the most recent full openings (ring buffer). Only accessed
+ * from the stop work handler and calibration reset. */
+static int64_t full_open_ms[FULL_STROKE_HISTORY];
+static int full_open_count;
+static int full_open_next;
+static bool last_open_full;
 
 static int init_position_storage(void) {
   struct flash_pages_info page_info;
@@ -296,21 +349,23 @@ static void schedule_position_save(void) {
 }
 
 static void restore_stop_gap(void) {
-  uint32_t learned_ms;
+  uint32_t learned_ms[2];
 
-  if (nvs_read(&position_nvs, STOP_GAP_NVS_ID, &learned_ms,
+  if (nvs_read(&position_nvs, STOP_GAP_NVS_ID, learned_ms,
                sizeof(learned_ms)) == sizeof(learned_ms)) {
-    atomic_set(&stop_gap_ms, (atomic_val_t)learned_ms);
+    atomic_set(&stop_gap_ms[0], (atomic_val_t)learned_ms[0]);
+    atomic_set(&stop_gap_ms[1], (atomic_val_t)learned_ms[1]);
   }
 }
 
 static void stop_gap_save_work_handler(struct k_work *work) {
-  uint32_t learned_ms = (uint32_t)atomic_get(&stop_gap_ms);
+  uint32_t learned_ms[2] = {(uint32_t)atomic_get(&stop_gap_ms[0]),
+                            (uint32_t)atomic_get(&stop_gap_ms[1])};
   ssize_t written;
 
   ARG_UNUSED(work);
 
-  written = nvs_write(&position_nvs, STOP_GAP_NVS_ID, &learned_ms,
+  written = nvs_write(&position_nvs, STOP_GAP_NVS_ID, learned_ms,
                       sizeof(learned_ms));
   if (written < 0 ||
       (written != 0 && (size_t)written != sizeof(learned_ms))) {
@@ -547,15 +602,78 @@ static void ota_window_begin(void) {
   (void)k_work_reschedule(&ota_window_end_work, K_MSEC(OTA_WINDOW_MS));
 }
 
+/* Records a full opening and, after a closing that ends at 0%, applies the
+ * closed-stop reset. Called from the stop work handler with the finished
+ * stroke's direction and duration. */
+static void finish_stroke(int8_t dir, int64_t stroke_ms) {
+  int32_t pos = atomic_get(&position_count);
+  int32_t min_pos = atomic_get(&cal_min_position);
+  int32_t max_pos = atomic_get(&cal_max_position);
+
+  if (max_pos <= min_pos) {
+    last_open_full = false;
+    return;
+  }
+
+  if (dir > 0) {
+    bool at_top = pos >= max_pos - CLOSED_MARGIN_COUNTS;
+
+    last_open_full = false;
+    if (at_top) {
+      bool matches = false;
+
+      if (full_open_count > 0) {
+        int64_t sum = 0;
+        int64_t avg;
+        int64_t diff;
+
+        for (int i = 0; i < full_open_count; i++) {
+          sum += full_open_ms[i];
+        }
+        avg = sum / full_open_count;
+        diff = stroke_ms > avg ? stroke_ms - avg : avg - stroke_ms;
+        matches = avg > 0 && diff * 100 <= avg * FULL_STROKE_TOLERANCE_PCT;
+      }
+      last_open_full = matches;
+      full_open_ms[full_open_next] = stroke_ms;
+      full_open_next = (full_open_next + 1) % FULL_STROKE_HISTORY;
+      if (full_open_count < FULL_STROKE_HISTORY) {
+        full_open_count++;
+      }
+    }
+  } else {
+    if (last_open_full && pos <= min_pos + CLOSED_MARGIN_COUNTS && pos != min_pos) {
+      atomic_set(&position_count, min_pos);
+      schedule_position_save();
+#ifdef CONFIG_GRMP_DEBUG_LOG
+      printk("Closed-stop reset pos=%d -> %d\n", (int)pos, (int)min_pos);
+#endif
+    }
+    last_open_full = false;
+  }
+}
+
 static void direction_stop_work_handler(struct k_work *work) {
   unsigned int key;
+  bool stroke_done;
+  int8_t done_dir = 0;
+  int64_t done_ms = 0;
 
   ARG_UNUSED(work);
   /* A half-finished pair at a stop must not pair with the next motion. */
   key = irq_lock();
   pending_event = HALL_EVENT_NONE;
+  stroke_done = stroke_active;
+  if (stroke_done) {
+    done_dir = stroke_dir_active;
+    done_ms = last_count_ms - stroke_start_ms;
+    stroke_active = false;
+  }
   irq_unlock(key);
   atomic_set(&last_direction, DIRECTION_STOPPED);
+  if (stroke_done) {
+    finish_stroke(done_dir, done_ms);
+  }
   if (atomic_get(&stop_gap_learning) != 0) {
     /* The learning sweep ends at the first stop; keep the learned value. */
     atomic_set(&stop_gap_learning, 0);
@@ -568,16 +686,17 @@ static void direction_stop_work_handler(struct k_work *work) {
  * last count interval, capped at the learned maximum. While learning, a gap
  * longer than the learned value is recorded when it is still inside the stop
  * threshold. */
-static void record_count(int64_t now_ms) {
-  int32_t learned_ms = atomic_get(&stop_gap_ms);
+static void record_count(int64_t now_ms, int8_t dir) {
+  atomic_t *gap_slot = &stop_gap_ms[STOP_GAP_IDX(dir)];
+  int32_t learned_ms = atomic_get(gap_slot);
   int64_t timeout_ms = STOP_GAP_MULTIPLIER * learned_ms;
 
   if (have_last_count) {
     int64_t gap_ms = now_ms - last_count_ms;
 
-    if (atomic_get(&stop_gap_learning) != 0 && gap_ms > learned_ms &&
+    if (atomic_get(&stop_gap_learning) == dir && gap_ms > learned_ms &&
         gap_ms < STOP_GAP_MULTIPLIER * learned_ms) {
-      atomic_set(&stop_gap_ms, (atomic_val_t)gap_ms);
+      atomic_set(gap_slot, (atomic_val_t)gap_ms);
       timeout_ms = STOP_GAP_MULTIPLIER * gap_ms;
     } else if (STOP_GAP_MULTIPLIER * gap_ms < timeout_ms) {
       timeout_ms = STOP_GAP_MULTIPLIER * gap_ms;
@@ -598,8 +717,32 @@ static void record_count(int64_t now_ms) {
  * counter-clockwise). An edge within HALL_PAIR_MIN_MS of the pending edge from
  * the other sensor is treated as noise and replaces the pending edge.
  */
+/* Direction the next count must take at a calibrated limit: +1 at 0%, -1 at
+ * 100%, 0 anywhere else (or before calibration). */
+static int8_t limit_dir(int32_t position) {
+  int32_t min_pos = atomic_get(&cal_min_position);
+  int32_t max_pos = atomic_get(&cal_max_position);
+
+  if (min_pos == max_pos) {
+    return 0;
+  }
+  if (position == min_pos) {
+    return 1;
+  }
+  if (position == max_pos) {
+    return -1;
+  }
+  return 0;
+}
+
 static void hall_edge(enum hall_event event, int64_t now_ms) {
   int64_t delta_ms;
+
+  if (pending_event != HALL_EVENT_NONE &&
+      (now_ms - pending_event_ms) > HALL_PAIR_TIMEOUT_MS) {
+    /* The partner never arrived; drop the half pair instead of holding it. */
+    pending_event = HALL_EVENT_NONE;
+  }
 
   if (pending_event == HALL_EVENT_NONE || pending_event == event) {
     pending_event = event;
@@ -614,26 +757,50 @@ static void hall_edge(enum hall_event event, int64_t now_ms) {
     int8_t raw = (pending_event == HALL_EVENT_B) ? 1 : -1;
 
     if (expect != 0) {
-      atomic_set(&cal_dir_position, raw != expect);
-      atomic_set(&cal_expect_dir, 0);
-      schedule_position_save();
+      if (raw == cal_confirm_raw) {
+        cal_confirm_count++;
+      } else {
+        cal_confirm_raw = raw;
+        cal_confirm_count = 1;
+      }
+      if (cal_confirm_count >= CAL_CONFIRM_PAIRS) {
+        atomic_set(&cal_dir_position, raw != expect);
+        atomic_set(&cal_expect_dir, 0);
+        schedule_position_save();
+      }
     }
 
-    int8_t dir = (int8_t)(raw * (atomic_get(&cal_dir_position) != 0 ? -1 : 1));
+    /* Unconfirmed pairs count in the expected sweep direction. */
+    int8_t dir = (atomic_get(&cal_expect_dir) != 0)
+                     ? expect
+                     : (int8_t)(raw * (atomic_get(&cal_dir_position) != 0 ? -1 : 1));
+    int8_t allowed = limit_dir(atomic_get(&position_count));
 
-    if (last_count_dir != 0 && dir != last_count_dir &&
-        (now_ms - last_count_ms) < BOUNCE_WINDOW_MS) {
-      /* Reversal right after a count: the shaft bounced over the same magnet,
-       * so cancel that count instead of adding a reverse one. */
+    if (allowed != 0 && dir != allowed) {
+      /* A limit cannot be passed, so a pulse away from it is a miscount and
+       * is ignored. This keeps 0% from going negative. */
+#ifdef CONFIG_GRMP_DEBUG_LOG
+      printk("Miscount ignored t=%lldms dir=%d pos=%d\n", (long long)now_ms,
+             (int)dir, (int)atomic_get(&position_count));
+#endif
+    } else if (last_count_dir != 0 && dir != last_count_dir &&
+               (now_ms - last_count_ms) < REVERSAL_QUIET_MS) {
+      /* Reversal inside the quiet time: the shaft bounced over the same
+       * magnet, so cancel that count instead of adding a reverse one. */
       atomic_sub(&position_count, last_count_dir);
       last_count_dir = 0;
       atomic_set(&last_direction, DIRECTION_STOPPED);
       schedule_position_save();
-#ifdef CONFIG_BT_DEBUG_LOG
+#ifdef CONFIG_GRMP_DEBUG_LOG
       printk("Bounce undo t=%lldms pos=%d\n", (long long)now_ms,
              (int)atomic_get(&position_count));
 #endif
     } else {
+      if (!stroke_active) {
+        stroke_active = true;
+        stroke_start_ms = now_ms;
+      }
+      stroke_dir_active = dir;
       if (dir > 0) {
         atomic_inc(&position_count);
         atomic_set(&last_direction, DIRECTION_CW);
@@ -642,11 +809,12 @@ static void hall_edge(enum hall_event event, int64_t now_ms) {
         atomic_set(&last_direction, DIRECTION_CCW);
       }
       last_count_dir = dir;
-      record_count(now_ms);
+      record_count(now_ms, dir);
       schedule_position_save();
-#ifdef CONFIG_BT_DEBUG_LOG
-      printk("Pulse t=%lldms dir=%s pos=%d\n", (long long)now_ms,
-             atomic_get(&last_direction) == DIRECTION_CW ? "CW" : "CCW",
+#ifdef CONFIG_GRMP_DEBUG_LOG
+      printk("Pulse t=%lldms raw=%d dir=%d expect=%d cal_dir_pos=%d allowed=%d pos=%d\n",
+             (long long)now_ms, (int)raw, (int)dir, (int)expect,
+             (int)atomic_get(&cal_dir_position), (int)allowed,
              (int)atomic_get(&position_count));
 #endif
     }
@@ -693,10 +861,15 @@ static int configure_input(const struct gpio_dt_spec *spec) {
  * (+1 up after CAL_MIN, -1 down after CAL_MAX), which fixes cal_dir_position. */
 static void begin_cal_sweep(int8_t expect) {
   atomic_set(&cal_expect_dir, expect);
-  atomic_set(&stop_gap_ms, STOP_GAP_INITIAL_MS);
-  atomic_set(&stop_gap_learning, 1);
+  cal_confirm_raw = 0;
+  cal_confirm_count = 0;
+  atomic_set(&stop_gap_ms[STOP_GAP_IDX(expect)], STOP_GAP_INITIAL_MS);
+  atomic_set(&stop_gap_learning, expect);
   have_last_count = false;
   last_count_dir = 0;
+  last_open_full = false;
+  full_open_count = 0;
+  full_open_next = 0;
   pending_event = HALL_EVENT_NONE;
 }
 
@@ -758,11 +931,8 @@ static int configure_static_ble_identity(void) {
     return id;
   }
 
-  char addr_str[BT_ADDR_LE_STR_LEN];
-  bt_addr_le_to_str(&addr, addr_str, sizeof(addr_str));
-#ifdef CONFIG_BT_DEBUG_LOG
-  printk("BLE MAC address: %s\n", addr_str);
-#endif
+  bt_addr_to_str(&addr.a, ble_mac_str, sizeof(ble_mac_str));
+  printk("BLE MAC address: %s\n", ble_mac_str);
 
   return id;
 }

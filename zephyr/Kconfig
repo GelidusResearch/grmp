@@ -1,0 +1,9 @@
+source "Kconfig.zephyr"
+
+menu "GRMP application"
+
+config GRMP_DEBUG_LOG
+	bool "Enable diagnostic logging (costs power; turn off for production)"
+	default n
+
+endmenu

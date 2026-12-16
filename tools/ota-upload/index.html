@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GRMP firmware upload (MCUmgr over BLE)</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2em auto; padding: 0 1em; color: #222; }
+  button { padding: .5em 1em; margin-right: .5em; }
+  progress { width: 100%; margin: 1em 0; }
+  #log { background: #111; color: #9f9; font: 12px Consolas, monospace; height: 260px; overflow: auto; padding: .5em; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>GRMP firmware upload</h1>
+<p>Hold P0.12 at power-up to open the 3-minute update window, then click Connect.
+Requires Chrome or Edge. Serve this page from <code>http://localhost</code> because Web Bluetooth needs a secure context.</p>
+<p><label>Application image (<code>zephyr.signed.bin</code>): <input type="file" id="file" accept=".bin"></label></p>
+<p>
+  <button id="connect">Connect</button>
+  <button id="upload" disabled>Upload and activate</button>
+  <button id="disconnect" disabled>Disconnect</button>
+</p>
+<progress id="progress" value="0" max="100"></progress>
+<div id="log"></div>
+
+<script>
+const SMP_SERVICE = '8d53dc1d-1db7-4cd3-868b-8a527460aa84';
+const INFO_SERVICE = 'a0e0c000-1d2b-4f5a-9c3e-6d4b8a2f1e01';
+const MAC_CHAR = 'a0e0c001-1d2b-4f5a-9c3e-6d4b8a2f1e01';
+const SMP_CHAR = 'da2e7828-fbce-4e01-ae9e-261174997c48';
+const OP_READ = 0, OP_WRITE = 2;
+const GROUP_OS = 0, GROUP_IMG = 1;
+const OS_RESET = 5;
+const IMG_STATE = 0, IMG_UPLOAD = 1;
+// Write-without-response payload per packet. Must fit the negotiated ATT MTU minus 3 bytes.
+const CHUNK = 100;
+const REQ_TIMEOUT_MS = 60000;
+
+const $ = id => document.getElementById(id);
+const logEl = $('log');
+function log(msg) {
+  logEl.textContent += `[${new Date().toLocaleTimeString()}] ${msg}\n`;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// ---- Minimal CBOR encoder (maps, text, byte strings, uints, bools, null) ----
+const enc = new TextEncoder();
+function cborHead(major, n) {
+  if (n < 24) return [(major << 5) | n];
+  if (n < 0x100) return [(major << 5) | 24, n];
+  if (n < 0x10000) return [(major << 5) | 25, n >> 8, n & 0xff];
+  return [(major << 5) | 26, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+}
+function cborEncode(v) {
+  if (v === true) return [0xf5];
+  if (v === false) return [0xf4];
+  if (v === null || v === undefined) return [0xf6];
+  if (typeof v === 'number') return cborHead(0, v);
+  if (typeof v === 'string') { const b = enc.encode(v); return [...cborHead(3, b.length), ...b]; }
+  if (v instanceof Uint8Array) return [...cborHead(2, v.length), ...v];
+  const keys = Object.keys(v);
+  return [...cborHead(5, keys.length), ...keys.flatMap(k => [...cborEncode(k), ...cborEncode(v[k])])];
+}
+
+// ---- Minimal CBOR decoder for device responses ----
+function cborDecode(buf) {
+  let pos = 0;
+  const arg = info => {
+    if (info < 24) return info;
+    if (info === 24) return buf[pos++];
+    if (info === 25) { const v = (buf[pos] << 8) | buf[pos + 1]; pos += 2; return v; }
+    if (info === 26) {
+      const v = ((buf[pos] << 24) >>> 0) + ((buf[pos + 1] << 16) | (buf[pos + 2] << 8) | buf[pos + 3]);
+      pos += 4;
+      return v;
+    }
+    throw new Error('unsupported CBOR length');
+  };
+  const item = () => {
+    const ib = buf[pos++];
+    const major = ib >> 5, info = ib & 0x1f;
+    switch (major) {
+      case 0: return arg(info);
+      case 1: return -1 - arg(info);
+      case 2: { const n = arg(info); const v = buf.slice(pos, pos + n); pos += n; return v; }
+      case 3: { const n = arg(info); const v = new TextDecoder().decode(buf.slice(pos, pos + n)); pos += n; return v; }
+      case 4: { const n = arg(info); const a = []; for (let i = 0; i < n; i++) a.push(item()); return a; }
+      case 5: { const n = arg(info); const o = {}; for (let i = 0; i < n; i++) { const k = item(); o[k] = item(); } return o; }
+      case 7:
+        if (info === 20) return false;
+        if (info === 21) return true;
+        if (info === 22 || info === 23) return null;
+        throw new Error('unsupported CBOR simple value');
+      default: throw new Error('unsupported CBOR major type');
+    }
+  };
+  return item();
+}
+
+// ---- SMP over BLE ----
+let device = null, char = null, seq = 0, rxBuf = new Uint8Array(0), pending = null;
+
+function concat(a, b) {
+  const c = new Uint8Array(a.length + b.length);
+  c.set(a);
+  c.set(b, a.length);
+  return c;
+}
+
+function onNotify(e) {
+  const v = e.target.value;
+  rxBuf = concat(rxBuf, new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+  while (rxBuf.length >= 8) {
+    const len = (rxBuf[2] << 8) | rxBuf[3];
+    if (rxBuf.length < 8 + len) break;
+    const frame = rxBuf.slice(0, 8 + len);
+    rxBuf = rxBuf.slice(8 + len);
+    const seqIn = frame[6];
+    if (pending && seqIn === pending.seq) {
+      const p = pending;
+      pending = null;
+      p.resolve(cborDecode(frame.slice(8)));
+    } else {
+      log(`ignored response with seq ${seqIn}`);
+    }
+  }
+}
+
+async function smpRequest(op, group, id, payload) {
+  const body = payload === undefined ? new Uint8Array(0) : new Uint8Array(cborEncode(payload));
+  const s = seq;
+  seq = (seq + 1) & 0xff;
+  const hdr = new Uint8Array([op, 0, body.length >> 8, body.length & 0xff, group >> 8, group & 0xff, s, id]);
+  const response = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending = null;
+      reject(new Error('timeout waiting for device'));
+    }, REQ_TIMEOUT_MS);
+    pending = { seq: s, resolve: r => { clearTimeout(timer); resolve(r); } };
+  });
+  await char.writeValueWithoutResponse(concat(hdr, body));
+  return response;
+}
+
+function checkRc(res, what) {
+  if (res.rc) throw new Error(`${what} failed, rc=${res.rc}`);
+}
+
+function setConnected(on) {
+  $('connect').disabled = on;
+  $('disconnect').disabled = !on;
+  $('upload').disabled = !on;
+}
+
+async function connect() {
+  device = await navigator.bluetooth.requestDevice({
+    filters: [{ namePrefix: 'GRMP' }, { services: [SMP_SERVICE] }],
+    optionalServices: [SMP_SERVICE, INFO_SERVICE],
+  });
+  device.addEventListener('gattserverdisconnected', () => {
+    log('disconnected');
+    char = null;
+    setConnected(false);
+  });
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(SMP_SERVICE);
+  char = await svc.getCharacteristic(SMP_CHAR);
+  char.addEventListener('characteristicvaluechanged', onNotify);
+  await char.startNotifications();
+  try {
+    const macChar = await (await server.getPrimaryService(INFO_SERVICE)).getCharacteristic(MAC_CHAR);
+    log(`device BLE MAC: ${new TextDecoder().decode(await macChar.readValue())}`);
+  } catch (e) {
+    log(`BLE MAC not available: ${e.message}`);
+  }
+  log(`connected to ${device.name || device.id}`);
+  setConnected(true);
+}
+
+async function upload(image) {
+  const total = image.length;
+  const bar = $('progress');
+  bar.max = total;
+  bar.value = 0;
+  let off = 0;
+  while (off < total) {
+    const data = image.subarray(off, Math.min(off + CHUNK, total));
+    const req = off === 0 ? { off, data, len: total } : { off, data };
+    const res = await smpRequest(OP_WRITE, GROUP_IMG, IMG_UPLOAD, req);
+    checkRc(res, 'upload');
+    if (typeof res.off !== 'number' || res.off <= off) throw new Error(`device did not advance upload offset (${res.off})`);
+    off = res.off;
+    bar.value = off;
+  }
+  log(`upload finished (${total} bytes)`);
+}
+
+async function activate() {
+  const st = await smpRequest(OP_READ, GROUP_IMG, IMG_STATE);
+  checkRc(st, 'state read');
+  const staged = st.images.find(i => i.image === 0 && i.slot === 1);
+  if (!staged || !staged.hash) throw new Error('no image found in the secondary slot');
+  const res = await smpRequest(OP_WRITE, GROUP_IMG, IMG_STATE, { hash: staged.hash, confirm: true });
+  checkRc(res, 'image confirm');
+  log('image marked confirmed; it will be swapped in on reset');
+}
+
+$('connect').onclick = async () => {
+  try { await connect(); } catch (e) { log(`connect error: ${e.message}`); }
+};
+
+$('disconnect').onclick = () => {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+};
+
+$('upload').onclick = async () => {
+  const f = $('file').files[0];
+  if (!f) return log('choose a .bin file first');
+  $('upload').disabled = true;
+  try {
+    const image = new Uint8Array(await f.arrayBuffer());
+    log(`uploading ${f.name}`);
+    await upload(image);
+    await activate();
+    log('resetting device');
+    // The device resets before replying, so a timeout here is expected.
+    await smpRequest(OP_WRITE, GROUP_OS, OS_RESET, {}).catch(() => {});
+    log('done. The device should boot the new application.');
+  } catch (e) {
+    log(`error: ${e.message}`);
+  } finally {
+    $('upload').disabled = !char;
+  }
+};
+</script>
+</body>
+</html>
