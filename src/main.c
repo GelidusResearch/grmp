@@ -669,6 +669,14 @@ static void hall_edge(enum hall_event event, int64_t now_ms) {
                      : (int8_t)(raw * (atomic_get(&cal_dir_position) != 0 ? -1 : 1));
     int8_t allowed = limit_dir(atomic_get(&position_count));
 
+    if (allowed != 0 && dir != allowed && !stroke_active && expect == 0) {
+      /* First pulse of a new stroke at a limit disagrees with the stored
+       * mapping, so the mapping is stale. Re-latch it from this pulse. */
+      atomic_set(&cal_dir_position, raw != allowed);
+      schedule_position_save();
+      dir = allowed;
+    }
+
     if (allowed != 0 && dir != allowed) {
       /* A limit cannot be passed, so a pulse away from it is a miscount and
        * is ignored. This keeps 0% from going negative. */
