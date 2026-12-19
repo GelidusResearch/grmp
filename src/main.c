@@ -75,8 +75,8 @@
 #define FULL_STROKE_HISTORY 5
 #define FULL_STROKE_TOLERANCE_PCT 2
 #define CLOSED_MARGIN_COUNTS 1
-#define ADV_BURST_DURATION_MS 1200
-#define ADV_HEARTBEAT_INTERVAL_MS (30 * MSEC_PER_SEC)
+#define ADV_BURST_DURATION_MS 400
+#define ADV_HEARTBEAT_INTERVAL_MS (60 * MSEC_PER_SEC) /* heartbeat interval full update once per minute */
 #define POSITION_SAVE_DELAY_MS (60 * MSEC_PER_SEC) /* save position every 60 seconds to prevent rapid fire saves */
 #define POSITION_STATE_NVS_ID 1U
 #define POSITION_STATE_MAGIC 0x47524D50U
@@ -86,6 +86,9 @@
 #define STOP_GAP_MULTIPLIER 2
 #define STOP_GAP_MIN_TIMEOUT_MS 350
 #define STOP_GAP_NVS_ID 2U
+#define CAL_STROKE_NVS_ID 3U
+/* A one-direction stroke within this of the calibrated stroke time is full. */
+#define CAL_STROKE_TOLERANCE_MS 1000
 /* Index into the per-direction stop gap: 0 for up (opening), 1 for down
  * (closing). Closing is faster under gravity, so the two need separate gaps. */
 #define STOP_GAP_IDX(dir) ((dir) > 0 ? 0 : 1)
@@ -267,6 +270,12 @@ static int64_t full_open_ms[FULL_STROKE_HISTORY];
 static int full_open_count;
 static int full_open_next;
 static bool last_open_full;
+/* Full-stroke time measured during calibration (min press to max press), in
+ * ms. 0 until measured. */
+static atomic_t cal_stroke_ms;
+static int64_t cal_sweep_start_ms;
+/* Set when the current stroke changes direction (reversal or bounce undo). */
+static bool stroke_mixed;
 
 static int init_position_storage(void) {
   struct flash_pages_info page_info;
@@ -341,6 +350,12 @@ static void position_save_work_handler(struct k_work *work) {
     printk("Position state save failed (err %d)\n", (int)written);
 #endif
   }
+
+  {
+    uint32_t cal_ms = (uint32_t)atomic_get(&cal_stroke_ms);
+
+    (void)nvs_write(&position_nvs, CAL_STROKE_NVS_ID, &cal_ms, sizeof(cal_ms));
+  }
 }
 
 static void schedule_position_save(void) {
@@ -355,6 +370,15 @@ static void restore_stop_gap(void) {
                sizeof(learned_ms)) == sizeof(learned_ms)) {
     atomic_set(&stop_gap_ms[0], (atomic_val_t)learned_ms[0]);
     atomic_set(&stop_gap_ms[1], (atomic_val_t)learned_ms[1]);
+  }
+}
+
+static void restore_cal_stroke(void) {
+  uint32_t cal_ms;
+
+  if (nvs_read(&position_nvs, CAL_STROKE_NVS_ID, &cal_ms, sizeof(cal_ms)) ==
+      sizeof(cal_ms)) {
+    atomic_set(&cal_stroke_ms, (atomic_val_t)cal_ms);
   }
 }
 
@@ -602,13 +626,25 @@ static void ota_window_begin(void) {
   (void)k_work_reschedule(&ota_window_end_work, K_MSEC(OTA_WINDOW_MS));
 }
 
+static bool stroke_matches_cal(int64_t stroke_ms) {
+  int64_t cal_ms = atomic_get(&cal_stroke_ms);
+  int64_t diff;
+
+  if (cal_ms <= 0) {
+    return false;
+  }
+  diff = stroke_ms > cal_ms ? stroke_ms - cal_ms : cal_ms - stroke_ms;
+  return diff <= CAL_STROKE_TOLERANCE_MS;
+}
+
 /* Records a full opening and, after a closing that ends at 0%, applies the
  * closed-stop reset. Called from the stop work handler with the finished
- * stroke's direction and duration. */
-static void finish_stroke(int8_t dir, int64_t stroke_ms) {
+ * stroke's direction, duration and whether it stayed in one direction. */
+static void finish_stroke(int8_t dir, int64_t stroke_ms, bool one_way) {
   int32_t pos = atomic_get(&position_count);
   int32_t min_pos = atomic_get(&cal_min_position);
   int32_t max_pos = atomic_get(&cal_max_position);
+  bool timed_full = one_way && stroke_matches_cal(stroke_ms);
 
   if (max_pos <= min_pos) {
     last_open_full = false;
@@ -622,6 +658,11 @@ static void finish_stroke(int8_t dir, int64_t stroke_ms) {
     if (at_top) {
       bool matches = false;
 
+      if (pos != max_pos) {
+        atomic_set(&position_count, max_pos);
+        schedule_position_save();
+      }
+
       if (full_open_count > 0) {
         int64_t sum = 0;
         int64_t avg;
@@ -634,7 +675,7 @@ static void finish_stroke(int8_t dir, int64_t stroke_ms) {
         diff = stroke_ms > avg ? stroke_ms - avg : avg - stroke_ms;
         matches = avg > 0 && diff * 100 <= avg * FULL_STROKE_TOLERANCE_PCT;
       }
-      last_open_full = matches;
+      last_open_full = matches || timed_full;
       full_open_ms[full_open_next] = stroke_ms;
       full_open_next = (full_open_next + 1) % FULL_STROKE_HISTORY;
       if (full_open_count < FULL_STROKE_HISTORY) {
@@ -642,7 +683,8 @@ static void finish_stroke(int8_t dir, int64_t stroke_ms) {
       }
     }
   } else {
-    if (last_open_full && pos <= min_pos + CLOSED_MARGIN_COUNTS && pos != min_pos) {
+    if ((last_open_full || timed_full) && pos <= min_pos + CLOSED_MARGIN_COUNTS &&
+        pos != min_pos) {
       atomic_set(&position_count, min_pos);
       schedule_position_save();
 #ifdef CONFIG_GRMP_DEBUG_LOG
@@ -656,6 +698,7 @@ static void finish_stroke(int8_t dir, int64_t stroke_ms) {
 static void direction_stop_work_handler(struct k_work *work) {
   unsigned int key;
   bool stroke_done;
+  bool one_way = false;
   int8_t done_dir = 0;
   int64_t done_ms = 0;
 
@@ -667,12 +710,13 @@ static void direction_stop_work_handler(struct k_work *work) {
   if (stroke_done) {
     done_dir = stroke_dir_active;
     done_ms = last_count_ms - stroke_start_ms;
+    one_way = !stroke_mixed;
     stroke_active = false;
   }
   irq_unlock(key);
   atomic_set(&last_direction, DIRECTION_STOPPED);
   if (stroke_done) {
-    finish_stroke(done_dir, done_ms);
+    finish_stroke(done_dir, done_ms, one_way);
   }
   if (atomic_get(&stop_gap_learning) != 0) {
     /* The learning sweep ends at the first stop; keep the learned value. */
@@ -776,6 +820,14 @@ static void hall_edge(enum hall_event event, int64_t now_ms) {
                      : (int8_t)(raw * (atomic_get(&cal_dir_position) != 0 ? -1 : 1));
     int8_t allowed = limit_dir(atomic_get(&position_count));
 
+    if (allowed != 0 && dir != allowed && !stroke_active && expect == 0) {
+      /* First pulse of a new stroke at a limit disagrees with the stored
+       * mapping, so the mapping is stale. Re-latch it from this pulse. */
+      atomic_set(&cal_dir_position, raw != allowed);
+      schedule_position_save();
+      dir = allowed;
+    }
+
     if (allowed != 0 && dir != allowed) {
       /* A limit cannot be passed, so a pulse away from it is a miscount and
        * is ignored. This keeps 0% from going negative. */
@@ -789,6 +841,9 @@ static void hall_edge(enum hall_event event, int64_t now_ms) {
        * magnet, so cancel that count instead of adding a reverse one. */
       atomic_sub(&position_count, last_count_dir);
       last_count_dir = 0;
+      if (stroke_active) {
+        stroke_mixed = true;
+      }
       atomic_set(&last_direction, DIRECTION_STOPPED);
       schedule_position_save();
 #ifdef CONFIG_GRMP_DEBUG_LOG
@@ -799,6 +854,9 @@ static void hall_edge(enum hall_event event, int64_t now_ms) {
       if (!stroke_active) {
         stroke_active = true;
         stroke_start_ms = now_ms;
+        stroke_mixed = false;
+      } else if (dir != stroke_dir_active) {
+        stroke_mixed = true;
       }
       stroke_dir_active = dir;
       if (dir > 0) {
@@ -892,8 +950,18 @@ static void cal_button_irq_handler(const struct device *dev,
     atomic_set(&cal_min_position, 0);
     atomic_set(&cal_max_position, 0);
     begin_cal_sweep(1);
+    cal_sweep_start_ms = k_uptime_get();
   }
   if ((pins & BIT(cal_max_button.pin)) != 0U) {
+    if (cal_sweep_start_ms != 0) {
+      int64_t measured_ms = k_uptime_get() - cal_sweep_start_ms;
+
+      if (measured_ms > 0) {
+        atomic_set(&cal_stroke_ms, (atomic_val_t)measured_ms);
+        state_changed = true;
+      }
+      cal_sweep_start_ms = 0;
+    }
     state_changed |= atomic_get(&cal_max_position) != position;
     atomic_set(&cal_max_position, position);
     begin_cal_sweep(-1);
@@ -990,6 +1058,7 @@ int main(void) {
   k_work_init_delayable(&direction_stop_work, direction_stop_work_handler);
   k_work_init(&stop_gap_save_work, stop_gap_save_work_handler);
   restore_stop_gap();
+  restore_cal_stroke();
 
   if (!device_is_ready(battery_adc)) {
 #ifdef CONFIG_BT_DEBUG_LOG
