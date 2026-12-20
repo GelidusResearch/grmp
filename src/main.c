@@ -33,6 +33,7 @@
 #include <string.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/printk.h>
+#include <zephyr/sys/reboot.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/types.h>
 
@@ -60,6 +61,8 @@
 /* Hold at power-up to open a connectable firmware update window. */
 #define OTA_BUTTON_PIN 12
 #define OTA_WINDOW_MS (3 * 60 * MSEC_PER_SEC)
+/* Holding OTA_BUTTON_PIN this long while running reboots into OTA mode. */
+#define OTA_RESET_HOLD_MS 2000
 
 /* One magnet pass fires both Hall sensors. A pending edge is held until the
  * other sensor fires or HALL_PAIR_TIMEOUT_MS passes without it. */
@@ -221,6 +224,8 @@ static struct k_work ota_restart_work;
 static atomic_t ota_window_open;
 /* Latched at power-up from the OTA_BUTTON_PIN hold. */
 static bool ota_requested;
+static struct gpio_callback ota_button_irq_cb;
+static struct k_work_delayable ota_reset_work;
 static struct k_work_delayable position_save_work;
 static struct nvs_fs position_nvs;
 static atomic_t position_count;
@@ -617,6 +622,28 @@ static struct bt_conn_cb ota_conn_cb = {
     .connected = ota_conn_connected,
     .disconnected = ota_conn_disconnected,
 };
+
+static void ota_reset_work_handler(struct k_work *work) {
+  ARG_UNUSED(work);
+  if (gpio_pin_get_dt(&ota_button) <= 0) {
+    return;
+  }
+  /* Flush the position state now, since the reboot drops pending saves. */
+  position_save_work_handler(NULL);
+  sys_reboot(SYS_REBOOT_COLD);
+}
+
+static void ota_button_irq_handler(const struct device *port,
+                                   struct gpio_callback *cb, uint32_t pins) {
+  ARG_UNUSED(port);
+  ARG_UNUSED(cb);
+  ARG_UNUSED(pins);
+  if (gpio_pin_get_dt(&ota_button) > 0) {
+    (void)k_work_reschedule(&ota_reset_work, K_MSEC(OTA_RESET_HOLD_MS));
+  } else {
+    (void)k_work_cancel_delayable(&ota_reset_work);
+  }
+}
 
 static void ota_window_begin(void) {
   if (start_ota_advertising() != 0) {
@@ -1055,6 +1082,7 @@ int main(void) {
   k_work_init_delayable(&ota_window_end_work, ota_window_end_handler);
   k_work_init(&ota_restart_work, ota_window_restart_handler);
   k_work_init_delayable(&position_save_work, position_save_work_handler);
+  k_work_init_delayable(&ota_reset_work, ota_reset_work_handler);
   k_work_init_delayable(&direction_stop_work, direction_stop_work_handler);
   k_work_init(&stop_gap_save_work, stop_gap_save_work_handler);
   restore_stop_gap();
@@ -1152,6 +1180,25 @@ int main(void) {
   }
   ota_requested = gpio_pin_get_dt(&ota_button) > 0;
   bt_conn_cb_register(&ota_conn_cb);
+
+  if (!ota_requested) {
+    gpio_init_callback(&ota_button_irq_cb, ota_button_irq_handler,
+                       BIT(ota_button.pin));
+    err = gpio_add_callback(ota_button.port, &ota_button_irq_cb);
+    if (err) {
+#ifdef CONFIG_BT_DEBUG_LOG
+      printk("Failed to add OTA button callback (err %d)\n", err);
+#endif
+      return -1;
+    }
+    err = gpio_pin_interrupt_configure_dt(&ota_button, GPIO_INT_EDGE_BOTH);
+    if (err) {
+#ifdef CONFIG_BT_DEBUG_LOG
+      printk("Failed to configure OTA button interrupt (err %d)\n", err);
+#endif
+      return -1;
+    }
+  }
 
   err =
       gpio_pin_interrupt_configure_dt(&cal_min_button, GPIO_INT_EDGE_TO_ACTIVE);
