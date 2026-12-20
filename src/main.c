@@ -895,9 +895,8 @@ static void hall_edge(enum hall_event event, int64_t now_ms) {
       last_count_dir = 0;
       /* A bounce at the closed stop does not make the stroke mixed, so the
        * closed-stop reset can still apply. */
-      if (stroke_active &&
-          atomic_get(&position_count) >
-              atomic_get(&cal_min_position) + CLOSED_MARGIN_COUNTS) {
+      if (stroke_active && atomic_get(&position_count) >
+                               atomic_get(&cal_min_position) + CLOSED_MARGIN_COUNTS) {
         stroke_mixed = true;
       }
       atomic_set(&last_direction, DIRECTION_STOPPED);
@@ -1021,7 +1020,6 @@ static void cal_button_irq_handler(const struct device *dev,
     }
     state_changed |= atomic_get(&cal_max_position) != position;
     atomic_set(&cal_max_position, position);
-    atomic_set(&cal_close_pending, 1);
     begin_cal_sweep(-1);
   }
 
