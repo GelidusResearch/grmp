@@ -34,7 +34,7 @@ const OS_RESET = 5;
 const IMG_STATE = 0, IMG_UPLOAD = 1;
 // Write-without-response payload per packet. Must fit the negotiated ATT MTU minus 3 bytes.
 const CHUNK = 100;
-const REQ_TIMEOUT_MS = 60000;
+const REQ_TIMEOUT_MS = 120000;
 
 const $ = id => document.getElementById(id);
 const logEl = $('log');
