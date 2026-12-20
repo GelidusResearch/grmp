@@ -90,6 +90,7 @@
 #define STOP_GAP_MIN_TIMEOUT_MS 350
 #define STOP_GAP_NVS_ID 2U
 #define CAL_STROKE_NVS_ID 3U
+#define CAL_CLOSE_NVS_ID 4U
 /* A one-direction stroke within this of the calibrated stroke time is full. */
 #define CAL_STROKE_TOLERANCE_MS 1000
 /* Index into the per-direction stop gap: 0 for up (opening), 1 for down
@@ -279,6 +280,10 @@ static bool last_open_full;
  * ms. 0 until measured. */
 static atomic_t cal_stroke_ms;
 static int64_t cal_sweep_start_ms;
+/* Closing stroke time, measured from the first one-way closing stroke after
+ * the max button press. cal_close_pending is set by that press. */
+static atomic_t cal_close_ms;
+static atomic_t cal_close_pending;
 /* Set when the current stroke changes direction (reversal or bounce undo). */
 static bool stroke_mixed;
 
@@ -361,6 +366,13 @@ static void position_save_work_handler(struct k_work *work) {
 
     (void)nvs_write(&position_nvs, CAL_STROKE_NVS_ID, &cal_ms, sizeof(cal_ms));
   }
+
+  {
+    uint32_t close_ms = (uint32_t)atomic_get(&cal_close_ms);
+
+    (void)nvs_write(&position_nvs, CAL_CLOSE_NVS_ID, &close_ms,
+                    sizeof(close_ms));
+  }
 }
 
 static void schedule_position_save(void) {
@@ -384,6 +396,11 @@ static void restore_cal_stroke(void) {
   if (nvs_read(&position_nvs, CAL_STROKE_NVS_ID, &cal_ms, sizeof(cal_ms)) ==
       sizeof(cal_ms)) {
     atomic_set(&cal_stroke_ms, (atomic_val_t)cal_ms);
+  }
+
+  if (nvs_read(&position_nvs, CAL_CLOSE_NVS_ID, &cal_ms, sizeof(cal_ms)) ==
+      sizeof(cal_ms)) {
+    atomic_set(&cal_close_ms, (atomic_val_t)cal_ms);
   }
 }
 
@@ -653,14 +670,13 @@ static void ota_window_begin(void) {
   (void)k_work_reschedule(&ota_window_end_work, K_MSEC(OTA_WINDOW_MS));
 }
 
-static bool stroke_matches_cal(int64_t stroke_ms) {
-  int64_t cal_ms = atomic_get(&cal_stroke_ms);
+static bool stroke_matches(int64_t stroke_ms, int64_t ref_ms) {
   int64_t diff;
 
-  if (cal_ms <= 0) {
+  if (ref_ms <= 0) {
     return false;
   }
-  diff = stroke_ms > cal_ms ? stroke_ms - cal_ms : cal_ms - stroke_ms;
+  diff = stroke_ms > ref_ms ? stroke_ms - ref_ms : ref_ms - stroke_ms;
   return diff <= CAL_STROKE_TOLERANCE_MS;
 }
 
@@ -671,7 +687,7 @@ static void finish_stroke(int8_t dir, int64_t stroke_ms, bool one_way) {
   int32_t pos = atomic_get(&position_count);
   int32_t min_pos = atomic_get(&cal_min_position);
   int32_t max_pos = atomic_get(&cal_max_position);
-  bool timed_full = one_way && stroke_matches_cal(stroke_ms);
+  bool timed_full = false;
 
   if (max_pos <= min_pos) {
     last_open_full = false;
@@ -681,6 +697,7 @@ static void finish_stroke(int8_t dir, int64_t stroke_ms, bool one_way) {
   if (dir > 0) {
     bool at_top = pos >= max_pos - CLOSED_MARGIN_COUNTS;
 
+    timed_full = one_way && stroke_matches(stroke_ms, atomic_get(&cal_stroke_ms));
     last_open_full = false;
     if (at_top) {
       bool matches = false;
@@ -710,8 +727,16 @@ static void finish_stroke(int8_t dir, int64_t stroke_ms, bool one_way) {
       }
     }
   } else {
-    if ((last_open_full || timed_full) && pos <= min_pos + CLOSED_MARGIN_COUNTS &&
-        pos != min_pos) {
+    bool near_min = pos <= min_pos + CLOSED_MARGIN_COUNTS;
+
+    if (one_way && near_min && atomic_get(&cal_close_pending) != 0) {
+      /* First one-way closing after the max press is the calibration close. */
+      atomic_set(&cal_close_ms, (atomic_val_t)stroke_ms);
+      atomic_set(&cal_close_pending, 0);
+      schedule_position_save();
+    }
+    timed_full = one_way && stroke_matches(stroke_ms, atomic_get(&cal_close_ms));
+    if ((last_open_full || timed_full) && near_min && pos != min_pos) {
       atomic_set(&position_count, min_pos);
       schedule_position_save();
 #ifdef CONFIG_GRMP_DEBUG_LOG
@@ -868,7 +893,11 @@ static void hall_edge(enum hall_event event, int64_t now_ms) {
        * magnet, so cancel that count instead of adding a reverse one. */
       atomic_sub(&position_count, last_count_dir);
       last_count_dir = 0;
-      if (stroke_active) {
+      /* A bounce at the closed stop does not make the stroke mixed, so the
+       * closed-stop reset can still apply. */
+      if (stroke_active &&
+          atomic_get(&position_count) >
+              atomic_get(&cal_min_position) + CLOSED_MARGIN_COUNTS) {
         stroke_mixed = true;
       }
       atomic_set(&last_direction, DIRECTION_STOPPED);
@@ -978,6 +1007,7 @@ static void cal_button_irq_handler(const struct device *dev,
     atomic_set(&cal_max_position, 0);
     begin_cal_sweep(1);
     cal_sweep_start_ms = k_uptime_get();
+    atomic_set(&cal_close_pending, 0);
   }
   if ((pins & BIT(cal_max_button.pin)) != 0U) {
     if (cal_sweep_start_ms != 0) {
@@ -991,6 +1021,7 @@ static void cal_button_irq_handler(const struct device *dev,
     }
     state_changed |= atomic_get(&cal_max_position) != position;
     atomic_set(&cal_max_position, position);
+    atomic_set(&cal_close_pending, 1);
     begin_cal_sweep(-1);
   }
 
