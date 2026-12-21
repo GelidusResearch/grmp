@@ -68,9 +68,6 @@
  * other sensor fires or HALL_PAIR_TIMEOUT_MS passes without it. */
 #define HALL_PAIR_MIN_MS 1
 #define HALL_PAIR_TIMEOUT_MS 1000
-/* A reversal inside this quiet time after a count is a bounce over the same
- * magnet (a stop on the magnet). Later reversals are accepted. */
-#define REVERSAL_QUIET_MS 800
 /* Closed-stop reset: an opening stroke whose duration is within
  * FULL_STROKE_TOLERANCE_PCT of the last FULL_STROKE_HISTORY full openings is a
  * full stroke. If the next closing stops within CLOSED_MARGIN_COUNTS of 0%,
@@ -80,6 +77,8 @@
 #define CLOSED_MARGIN_COUNTS 1
 #define ADV_BURST_DURATION_MS 400
 #define ADV_HEARTBEAT_INTERVAL_MS (60 * MSEC_PER_SEC) /* heartbeat interval full update once per minute */
+#define ADV_REPEAT_COUNT 2
+#define ADV_REPEAT_INTERVAL_MS 500
 #define POSITION_SAVE_DELAY_MS (60 * MSEC_PER_SEC) /* save position every 60 seconds to prevent rapid fire saves */
 #define POSITION_STATE_NVS_ID 1U
 #define POSITION_STATE_MAGIC 0x47524D50U
@@ -87,7 +86,7 @@
  * with 2 counts per revolution (78.5 mm per count) is about 550 ms. */
 #define STOP_GAP_INITIAL_MS 550
 #define STOP_GAP_MULTIPLIER 2
-#define STOP_GAP_MIN_TIMEOUT_MS 350
+#define STOP_GAP_MIN_TIMEOUT_MS 150
 #define STOP_GAP_NVS_ID 2U
 #define CAL_STROKE_NVS_ID 3U
 #define CAL_CLOSE_NVS_ID 4U
@@ -219,6 +218,8 @@ static struct gpio_callback cal_button_irq_cb;
 static struct k_work adv_update_work;
 static struct k_work_delayable adv_stop_work;
 static struct k_work_delayable adv_heartbeat_work;
+static struct k_work_delayable adv_repeat_work;
+static atomic_t adv_repeats_left;
 static struct k_work_delayable ota_window_end_work;
 static struct k_work ota_restart_work;
 /* Set while a 3 minute connectable update window is open. */
@@ -265,7 +266,6 @@ static int64_t pending_event_ms;
 static bool have_last_count;
 static int64_t last_count_ms;
 /* Direction (+1 up, -1 down) of the last count; 0 after a bounce undo. */
-static int8_t last_count_dir;
 /* Current stroke: from its first count until the direction stop. */
 static bool stroke_active;
 static int64_t stroke_start_ms;
@@ -531,7 +531,7 @@ static void advertise_packet_burst(bool force) {
   }
 
   if (err) {
-#ifdef CONFIG_BT_DEBUG_LOG
+#ifdef CONFIG_GRMP_DEBUG_LOG
     printk("Advertising update failed (err %d)\n", err);
 #endif
     return;
@@ -542,7 +542,7 @@ static void advertise_packet_burst(bool force) {
   (void)k_work_reschedule(&adv_stop_work, K_MSEC(ADV_BURST_DURATION_MS));
   (void)k_work_reschedule(&adv_heartbeat_work,
                           K_MSEC(ADV_HEARTBEAT_INTERVAL_MS));
-#ifdef CONFIG_BT_DEBUG_LOG
+#ifdef CONFIG_GRMP_DEBUG_LOG
   printk("ADV_BURST t=%lldms reason=%s ret=%d pos=%d pct=%u dir=%d "
          "batt=%umV btn=0x%x\n",
          (long long)k_uptime_get(), force ? "heartbeat" : "change", err,
@@ -569,7 +569,7 @@ static void adv_stop_work_handler(struct k_work *work) {
   if (err == 0) {
     adv_active = false;
   } else {
-#ifdef CONFIG_BT_DEBUG_LOG
+#ifdef CONFIG_GRMP_DEBUG_LOG
     printk("Advertising stop failed (err %d)\n", err);
 #endif
   }
@@ -578,6 +578,22 @@ static void adv_stop_work_handler(struct k_work *work) {
 static void adv_heartbeat_work_handler(struct k_work *work) {
   ARG_UNUSED(work);
   advertise_packet_burst(true);
+}
+
+/* Extra bursts after a button press or stroke end, so a tracker that misses
+ * one 400 ms burst still sees the new position. */
+static void adv_repeat_work_handler(struct k_work *work) {
+  ARG_UNUSED(work);
+  advertise_packet_burst(true);
+  if (atomic_dec(&adv_repeats_left) > 1) {
+    (void)k_work_reschedule(&adv_repeat_work,
+                            K_MSEC(ADV_REPEAT_INTERVAL_MS));
+  }
+}
+
+static void adv_request_repeat(void) {
+  atomic_set(&adv_repeats_left, ADV_REPEAT_COUNT);
+  (void)k_work_reschedule(&adv_repeat_work, K_MSEC(ADV_REPEAT_INTERVAL_MS));
 }
 
 /* Replaces the burst advertising set with a connectable one for the update
@@ -736,6 +752,13 @@ static void finish_stroke(int8_t dir, int64_t stroke_ms, bool one_way) {
       schedule_position_save();
     }
     timed_full = one_way && stroke_matches(stroke_ms, atomic_get(&cal_close_ms));
+#ifdef CONFIG_GRMP_DEBUG_LOG
+    printk("Close done pos=%d min=%d one_way=%d near_min=%d stroke=%lldms "
+           "ref=%ldms open_full=%d\n",
+           (int)pos, (int)min_pos, (int)one_way, (int)near_min,
+           (long long)stroke_ms, (long)atomic_get(&cal_close_ms),
+           (int)last_open_full);
+#endif
     if ((last_open_full || timed_full) && near_min && pos != min_pos) {
       atomic_set(&position_count, min_pos);
       schedule_position_save();
@@ -776,6 +799,7 @@ static void direction_stop_work_handler(struct k_work *work) {
     k_work_submit(&stop_gap_save_work);
   }
   k_work_submit(&adv_update_work);
+  adv_request_repeat();
 }
 
 /* Called from the Hall ISR on every counted pulse. The stop timeout follows the
@@ -887,30 +911,16 @@ static void hall_edge(enum hall_event event, int64_t now_ms) {
       printk("Miscount ignored t=%lldms dir=%d pos=%d\n", (long long)now_ms,
              (int)dir, (int)atomic_get(&position_count));
 #endif
-    } else if (last_count_dir != 0 && dir != last_count_dir &&
-               (now_ms - last_count_ms) < REVERSAL_QUIET_MS) {
-      /* Reversal inside the quiet time: the shaft bounced over the same
-       * magnet, so cancel that count instead of adding a reverse one. */
-      atomic_sub(&position_count, last_count_dir);
-      last_count_dir = 0;
-      /* A bounce at the closed stop does not make the stroke mixed, so the
-       * closed-stop reset can still apply. */
-      if (stroke_active && atomic_get(&position_count) >
-                               atomic_get(&cal_min_position) + CLOSED_MARGIN_COUNTS) {
-        stroke_mixed = true;
-      }
-      atomic_set(&last_direction, DIRECTION_STOPPED);
-      schedule_position_save();
-#ifdef CONFIG_GRMP_DEBUG_LOG
-      printk("Bounce undo t=%lldms pos=%d\n", (long long)now_ms,
-             (int)atomic_get(&position_count));
-#endif
     } else {
       if (!stroke_active) {
         stroke_active = true;
         stroke_start_ms = now_ms;
         stroke_mixed = false;
-      } else if (dir != stroke_dir_active) {
+      } else if (dir != stroke_dir_active &&
+                 atomic_get(&position_count) >
+                     atomic_get(&cal_min_position) + CLOSED_MARGIN_COUNTS) {
+        /* A bounce at the closed stop does not make the stroke mixed, so the
+         * closed-stop reset can still apply. */
         stroke_mixed = true;
       }
       stroke_dir_active = dir;
@@ -921,7 +931,6 @@ static void hall_edge(enum hall_event event, int64_t now_ms) {
         atomic_dec(&position_count);
         atomic_set(&last_direction, DIRECTION_CCW);
       }
-      last_count_dir = dir;
       record_count(now_ms, dir);
       schedule_position_save();
 #ifdef CONFIG_GRMP_DEBUG_LOG
@@ -979,7 +988,6 @@ static void begin_cal_sweep(int8_t expect) {
   atomic_set(&stop_gap_ms[STOP_GAP_IDX(expect)], STOP_GAP_INITIAL_MS);
   atomic_set(&stop_gap_learning, expect);
   have_last_count = false;
-  last_count_dir = 0;
   last_open_full = false;
   full_open_count = 0;
   full_open_next = 0;
@@ -1020,6 +1028,7 @@ static void cal_button_irq_handler(const struct device *dev,
     }
     state_changed |= atomic_get(&cal_max_position) != position;
     atomic_set(&cal_max_position, position);
+    atomic_set(&cal_close_pending, 1);
     begin_cal_sweep(-1);
   }
 
@@ -1027,6 +1036,7 @@ static void cal_button_irq_handler(const struct device *dev,
     schedule_position_save();
   }
   k_work_submit(&adv_update_work);
+  adv_request_repeat();
 }
 
 /* Build a fixed BLE identity (random static) address from Nordic's
@@ -1063,13 +1073,13 @@ static int configure_static_ble_identity(void) {
 
 static void bt_ready(int err) {
   if (err) {
-#ifdef CONFIG_BT_DEBUG_LOG
+#ifdef CONFIG_GRMP_DEBUG_LOG
     printk("Bluetooth init failed (err %d)\n", err);
 #endif
     return;
   }
 
-#ifdef CONFIG_BT_DEBUG_LOG
+#ifdef CONFIG_GRMP_DEBUG_LOG
   printk("Bluetooth initialized\n");
 #endif
   atomic_set(&bluetooth_ready, 1);
@@ -1077,7 +1087,7 @@ static void bt_ready(int err) {
     ota_window_begin();
   }
   k_work_submit(&adv_update_work);
-#ifdef CONFIG_BT_DEBUG_LOG
+#ifdef CONFIG_GRMP_DEBUG_LOG
   printk("Position sensor ready, advertising in bursts as %s\n", DEVICE_NAME);
 #endif
 }
@@ -1108,6 +1118,7 @@ int main(void) {
   k_work_init(&adv_update_work, adv_update_work_handler);
   k_work_init_delayable(&adv_stop_work, adv_stop_work_handler);
   k_work_init_delayable(&adv_heartbeat_work, adv_heartbeat_work_handler);
+  k_work_init_delayable(&adv_repeat_work, adv_repeat_work_handler);
   k_work_init_delayable(&ota_window_end_work, ota_window_end_handler);
   k_work_init(&ota_restart_work, ota_window_restart_handler);
   k_work_init_delayable(&position_save_work, position_save_work_handler);
