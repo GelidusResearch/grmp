@@ -1,6 +1,11 @@
 How to build PlatformIO based project
 =====================================
 
+The current Zephyr configuration disables learned stop gaps and automatic
+stroke-end corrections for count testing. Set `CONFIG_GRMP_STROKE_TIMING=y`
+in `zephyr/prj.conf` to restore them. While disabled, direction stops after a
+fixed 1.1 seconds without a counted pulse; endpoint counts are not snapped.
+
 1. [Install PlatformIO Core](https://docs.platformio.org/page/core.html)
 2. Download [development platform with examples](https://github.com/platformio/platform-nordicnrf52/archive/develop.zip)
 3. Extract ZIP archive

@@ -361,15 +361,12 @@ static void position_save_work_handler(struct k_work *work) {
 #endif
   }
 
-  {
+  if (IS_ENABLED(CONFIG_GRMP_STROKE_TIMING)) {
     uint32_t cal_ms = (uint32_t)atomic_get(&cal_stroke_ms);
 
     (void)nvs_write(&position_nvs, CAL_STROKE_NVS_ID, &cal_ms, sizeof(cal_ms));
-  }
 
-  {
     uint32_t close_ms = (uint32_t)atomic_get(&cal_close_ms);
-
     (void)nvs_write(&position_nvs, CAL_CLOSE_NVS_ID, &close_ms,
                     sizeof(close_ms));
   }
@@ -790,10 +787,11 @@ static void direction_stop_work_handler(struct k_work *work) {
   }
   irq_unlock(key);
   atomic_set(&last_direction, DIRECTION_STOPPED);
-  if (stroke_done) {
+  if (stroke_done && IS_ENABLED(CONFIG_GRMP_STROKE_TIMING)) {
     finish_stroke(done_dir, done_ms, one_way);
   }
-  if (atomic_get(&stop_gap_learning) != 0) {
+  if (IS_ENABLED(CONFIG_GRMP_STROKE_TIMING) &&
+      atomic_get(&stop_gap_learning) != 0) {
     /* The learning sweep ends at the first stop; keep the learned value. */
     atomic_set(&stop_gap_learning, 0);
     k_work_submit(&stop_gap_save_work);
@@ -810,6 +808,13 @@ static void record_count(int64_t now_ms, int8_t dir) {
   atomic_t *gap_slot = &stop_gap_ms[STOP_GAP_IDX(dir)];
   int32_t learned_ms = atomic_get(gap_slot);
   int64_t timeout_ms = STOP_GAP_MULTIPLIER * learned_ms;
+
+  if (!IS_ENABLED(CONFIG_GRMP_STROKE_TIMING)) {
+    last_count_ms = now_ms;
+    (void)k_work_reschedule(&direction_stop_work,
+                            K_MSEC(STOP_GAP_MULTIPLIER * STOP_GAP_INITIAL_MS));
+    return;
+  }
 
   if (have_last_count) {
     int64_t gap_ms = now_ms - last_count_ms;
@@ -985,8 +990,10 @@ static void begin_cal_sweep(int8_t expect) {
   atomic_set(&cal_expect_dir, expect);
   cal_confirm_raw = 0;
   cal_confirm_count = 0;
-  atomic_set(&stop_gap_ms[STOP_GAP_IDX(expect)], STOP_GAP_INITIAL_MS);
-  atomic_set(&stop_gap_learning, expect);
+  if (IS_ENABLED(CONFIG_GRMP_STROKE_TIMING)) {
+    atomic_set(&stop_gap_ms[STOP_GAP_IDX(expect)], STOP_GAP_INITIAL_MS);
+    atomic_set(&stop_gap_learning, expect);
+  }
   have_last_count = false;
   last_open_full = false;
   full_open_count = 0;
@@ -1013,11 +1020,13 @@ static void cal_button_irq_handler(const struct device *dev,
     atomic_set(&cal_min_position, 0);
     atomic_set(&cal_max_position, 0);
     begin_cal_sweep(1);
-    cal_sweep_start_ms = k_uptime_get();
-    atomic_set(&cal_close_pending, 0);
+    if (IS_ENABLED(CONFIG_GRMP_STROKE_TIMING)) {
+      cal_sweep_start_ms = k_uptime_get();
+      atomic_set(&cal_close_pending, 0);
+    }
   }
   if ((pins & BIT(cal_max_button.pin)) != 0U) {
-    if (cal_sweep_start_ms != 0) {
+    if (IS_ENABLED(CONFIG_GRMP_STROKE_TIMING) && cal_sweep_start_ms != 0) {
       int64_t measured_ms = k_uptime_get() - cal_sweep_start_ms;
 
       if (measured_ms > 0) {
@@ -1028,7 +1037,9 @@ static void cal_button_irq_handler(const struct device *dev,
     }
     state_changed |= atomic_get(&cal_max_position) != position;
     atomic_set(&cal_max_position, position);
-    atomic_set(&cal_close_pending, 1);
+    if (IS_ENABLED(CONFIG_GRMP_STROKE_TIMING)) {
+      atomic_set(&cal_close_pending, 1);
+    }
     begin_cal_sweep(-1);
   }
 
@@ -1125,8 +1136,10 @@ int main(void) {
   k_work_init_delayable(&ota_reset_work, ota_reset_work_handler);
   k_work_init_delayable(&direction_stop_work, direction_stop_work_handler);
   k_work_init(&stop_gap_save_work, stop_gap_save_work_handler);
-  restore_stop_gap();
-  restore_cal_stroke();
+  if (IS_ENABLED(CONFIG_GRMP_STROKE_TIMING)) {
+    restore_stop_gap();
+    restore_cal_stroke();
+  }
 
   if (!device_is_ready(battery_adc)) {
 #ifdef CONFIG_BT_DEBUG_LOG

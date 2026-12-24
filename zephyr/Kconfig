@@ -6,4 +6,8 @@ config GRMP_DEBUG_LOG
 	bool "Enable diagnostic logging (costs power; turn off for production)"
 	default n
 
+config GRMP_STROKE_TIMING
+	bool "Enable learned stop gaps and timed stroke corrections"
+	default y
+
 endmenu
