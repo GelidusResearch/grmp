@@ -6,6 +6,11 @@ stroke-end corrections for count testing. Set `CONFIG_GRMP_STROKE_TIMING=y`
 in `zephyr/prj.conf` to restore them. While disabled, direction stops after a
 fixed 1.1 seconds without a counted pulse; endpoint counts are not snapped.
 
+Production builds disable application and MCUboot diagnostic logging. The
+application still prints its BLE MAC address over RTT at startup. To enable
+application diagnostics, set `CONFIG_GRMP_DEBUG_LOG=y` and `CONFIG_LOG=y` in
+`zephyr/prj.conf`, then rebuild and flash.
+
 1. [Install PlatformIO Core](https://docs.platformio.org/page/core.html)
 2. Download [development platform with examples](https://github.com/platformio/platform-nordicnrf52/archive/develop.zip)
 3. Extract ZIP archive
@@ -44,6 +49,6 @@ Set-Location X:\zephyrws
 3. Flash Application
    J-Link>loadfile X:/zephyrbuild/grmp/zephyr/zephyr/zephyr.signed.hex
 
-# JLINK Logging
+# JLINK RTT output
 "C:\Program Files\SEGGER\JLink\JLinkRTTLogger.exe" -Device NRF52832_XXAA -if SWD -Speed 4000 -RTTChannel 0 rtt.log
 ```
